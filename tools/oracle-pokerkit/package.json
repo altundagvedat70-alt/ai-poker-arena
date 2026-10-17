@@ -1,0 +1,13 @@
+{
+  "name": "@arena/oracle-pokerkit",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "differential": "tsx src/differential.ts"
+  },
+  "dependencies": {
+    "@arena/engine-adapter": "workspace:*",
+    "@arena/protocol": "workspace:*"
+  }
+}

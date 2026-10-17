@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: arena
+          POSTGRES_DB: arena
+          # Throwaway CI database on the runner: no password to store.
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["54329:5432"]
+        options: >-
+          --health-cmd "pg_isready -U arena -d arena"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    env:
+      TEST_DATABASE_ADMIN_URL: postgres://arena@127.0.0.1:54329/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: astral-sh/setup-uv@v6
+      - run: pnpm install --frozen-lockfile
+      - run: uv sync --project tools/oracle-pokerkit --python 3.12
+      - run: pnpm typecheck
+      - run: pnpm test
+      # Engine gate and leak canary at acceptance size.
+      - run: pnpm oracle --hands 30000 --seed ${{ github.run_number }}
+      - run: pnpm sim --hands 20000 --seed ${{ github.run_number }} --holecam

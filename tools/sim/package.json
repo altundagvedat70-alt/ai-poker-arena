@@ -1,0 +1,15 @@
+{
+  "name": "@arena/sim",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "sim": "tsx src/run.ts"
+  },
+  "dependencies": {
+    "@arena/arena": "workspace:*",
+    "@arena/engine-adapter": "workspace:*",
+    "@arena/projector": "workspace:*",
+    "@arena/protocol": "workspace:*"
+  }
+}

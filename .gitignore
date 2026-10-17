@@ -1,0 +1,26 @@
+# Dependencies and build output
+node_modules/
+dist/
+build/
+coverage/
+*.tsbuildinfo
+.turbo/
+
+# Python (PokerKit oracle)
+tools/oracle-pokerkit/.venv/
+__pycache__/
+*.pyc
+
+# Secrets and local configuration: never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Logs and temporary files
+*.log
+tmp/
+.tmp/
+*.swp
+.DS_Store

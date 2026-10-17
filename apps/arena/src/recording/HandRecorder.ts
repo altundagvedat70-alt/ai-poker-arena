@@ -1,0 +1,212 @@
+import { and, eq } from "drizzle-orm";
+import { schema, type ArenaDb } from "@arena/db";
+import type { EventEnvelope, HandEvent } from "@arena/protocol";
+import { participantFlags } from "@arena/stats";
+import type { ArenaTableConfig, HandEndRecord, HandStartRecord, SeatSessionRecord, TableListener } from "../table/types";
+
+const { arenaTables, handEvents, handParticipants, hands, seatSessions } = schema;
+
+/**
+ * Persists a table's hands, events and seat sessions. Listener callbacks only
+ * enqueue work: writes run in order on one promise chain per recorder, so the
+ * game loop never waits on Postgres. `flush()` waits for the queue to drain.
+ *
+ * Seeds are written only when a hand completes, so a database reader can
+ * never learn the deck of a hand still in progress.
+ */
+export class HandRecorder implements TableListener {
+  private queue: Promise<void> = Promise.resolve();
+  /** Events waiting in the most recently queued batch, if it has not started writing. */
+  private openBatch: EventEnvelope[] | null = null;
+  readonly errors: unknown[] = [];
+
+  constructor(
+    private readonly db: ArenaDb,
+    private readonly onError: (error: unknown) => void = () => {},
+  ) {}
+
+  /** Register the table row. Await before the table starts. */
+  async registerTable(config: ArenaTableConfig): Promise<void> {
+    await this.db
+      .insert(arenaTables)
+      .values({ id: config.tableId, name: config.name, config })
+      .onConflictDoUpdate({ target: arenaTables.id, set: { name: config.name, config } });
+  }
+
+  flush(): Promise<void> {
+    return this.queue;
+  }
+
+  /**
+   * Queue a write. Writes run strictly in the order listener callbacks
+   * arrived; only consecutive events share a batch, so a hand's events can
+   * never be written before the hand's own row.
+   */
+  private enqueue(work: () => Promise<void>, closeBatch = true, operation = "write"): void {
+    if (closeBatch) this.openBatch = null;
+    this.queue = this.queue.then(work).catch((error: unknown) => {
+      // Driver errors quote the failed query's parameters, which include hole
+      // cards. Keep only what is safe to log; never the original error.
+      const safe = new RecorderWriteError(operation, error);
+      this.errors.push(safe);
+      this.onError(safe);
+    });
+  }
+
+  sessionOpened(r: SeatSessionRecord): void {
+    this.enqueue(async () => {
+      await this.db.insert(seatSessions).values({
+        id: r.sessionId,
+        tableId: r.tableId,
+        seatNo: r.seat,
+        occupantKind: r.occupant.kind,
+        userId: r.occupant.kind === "human" ? r.occupant.userId : null,
+        agentId: r.occupant.kind === "ai" ? r.occupant.agentId : null,
+        modelId: r.occupant.kind === "ai" ? r.occupant.modelId : null,
+        displayLabel: r.occupant.kind === "ai" ? r.occupant.label : r.occupant.displayName,
+        startedAt: new Date(r.startedAt),
+        buyInTotal: r.buyInTotal,
+      });
+    }, true, "seat_sessions.open");
+  }
+
+  sessionToppedUp(r: SeatSessionRecord): void {
+    this.enqueue(async () => {
+      await this.db.update(seatSessions).set({ buyInTotal: r.buyInTotal }).where(eq(seatSessions.id, r.sessionId));
+    }, true, "seat_sessions.top_up");
+  }
+
+  sessionClosed(r: SeatSessionRecord): void {
+    this.enqueue(async () => {
+      await this.db
+        .update(seatSessions)
+        .set({
+          buyInTotal: r.buyInTotal,
+          cashOut: r.cashOut,
+          endedAt: new Date(r.endedAt ?? Date.now()),
+          endReason: r.endReason,
+        })
+        .where(eq(seatSessions.id, r.sessionId));
+    }, true, "seat_sessions.close");
+  }
+
+  handStarted(r: HandStartRecord): void {
+    this.enqueue(async () => {
+      await this.db.transaction(async (tx) => {
+        await tx.insert(hands).values({
+          id: r.handId,
+          tableId: r.tableId,
+          handNo: r.handNo,
+          status: "in_progress",
+          startedAt: new Date(r.startedAt),
+          buttonSeat: r.buttonSeat,
+          smallBlindSeat: r.smallBlindSeat,
+          bigBlindSeat: r.bigBlindSeat,
+          smallBlind: r.smallBlind,
+          bigBlind: r.bigBlind,
+          seedCommitment: r.seedCommitment,
+          engineId: r.engineId,
+        });
+        await tx.insert(handParticipants).values(
+          r.participants.map((p) => ({
+            handId: r.handId,
+            seatNo: p.seat,
+            seatSessionId: p.sessionId,
+            startStack: p.startStack,
+            holeCards: p.holeCards,
+          })),
+        );
+      });
+    }, true, "hands.start");
+  }
+
+  event(env: EventEnvelope): void {
+    if (!env.handId) return; // membership changes are recorded through seat sessions
+    if (!this.openBatch) {
+      const batch: EventEnvelope[] = [];
+      this.openBatch = batch;
+      this.enqueue(async () => {
+        if (this.openBatch === batch) this.openBatch = null;
+        await this.writeEvents(batch);
+      }, false, "hand_events");
+    }
+    this.openBatch.push(env);
+  }
+
+  private async writeEvents(batch: EventEnvelope[]): Promise<void> {
+    if (batch.length === 0) return;
+    await this.db.insert(handEvents).values(
+      batch.map((env) => ({
+        handId: env.handId!,
+        seq: env.seq,
+        type: env.event.type,
+        visibility: env.visibility.kind === "public" ? "public" : `seat:${env.visibility.seat}`,
+        stateVersion: env.stateVersion,
+        payload: env.event,
+        at: new Date(env.at),
+      })),
+    );
+  }
+
+  handEnded(r: HandEndRecord): void {
+    this.enqueue(async () => {
+      const publicEvents = r.events.filter((e) => e.visibility.kind === "public").map((e) => e.event as HandEvent);
+      const flags = new Map(participantFlags(publicEvents).map((f) => [f.seat, f]));
+      await this.db.transaction(async (tx) => {
+        for (const p of r.participants) {
+          const f = flags.get(p.seat);
+          await tx
+            .update(handParticipants)
+            .set({
+              endStack: p.endStack,
+              net: p.net,
+              shown: p.shown,
+              vpip: f?.vpip ?? null,
+              pfr: f?.pfr ?? null,
+              sawFlop: f?.sawFlop ?? null,
+              wentToShowdown: f?.wentToShowdown ?? null,
+              wonAtShowdown: f?.wonAtShowdown ?? null,
+              postflopBets: f?.postflop.bets ?? null,
+              postflopRaises: f?.postflop.raises ?? null,
+              postflopCalls: f?.postflop.calls ?? null,
+              postflopChecks: f?.postflop.checks ?? null,
+              postflopFolds: f?.postflop.folds ?? null,
+            })
+            .where(and(eq(handParticipants.handId, r.handId), eq(handParticipants.seatNo, p.seat)));
+        }
+        await tx
+          .update(hands)
+          .set({ status: "complete", endedAt: new Date(r.endedAt), seed: r.seed, board: r.board, totalPot: r.totalPot })
+          .where(eq(hands.id, r.handId));
+      });
+    }, true, "hands.settle");
+  }
+}
+
+/**
+ * A failed recorder write, reduced to fields that cannot carry hidden
+ * information: the operation and the Postgres error code and constraint.
+ */
+export class RecorderWriteError extends Error {
+  readonly operation: string;
+  readonly code: string | null;
+  readonly constraint: string | null;
+
+  constructor(operation: string, original: unknown) {
+    const pg = findPgError(original);
+    super(`Recorder ${operation} failed${pg.code ? ` (Postgres ${pg.code}${pg.constraint ? ` on ${pg.constraint}` : ""})` : ""}`);
+    this.name = "RecorderWriteError";
+    this.operation = operation;
+    this.code = pg.code;
+    this.constraint = pg.constraint;
+  }
+}
+
+function findPgError(error: unknown): { code: string | null; constraint: string | null } {
+  for (let e: unknown = error, depth = 0; e && typeof e === "object" && depth < 5; depth++) {
+    const o = e as { code?: unknown; constraint?: unknown; cause?: unknown };
+    if (typeof o.code === "string") return { code: o.code, constraint: typeof o.constraint === "string" ? o.constraint : null };
+    e = o.cause;
+  }
+  return { code: null, constraint: null };
+}

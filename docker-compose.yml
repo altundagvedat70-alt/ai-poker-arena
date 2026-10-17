@@ -1,0 +1,19 @@
+# Local development database. Not for production use.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: arena
+      POSTGRES_PASSWORD: ${ARENA_DB_PASSWORD:?Set ARENA_DB_PASSWORD in .env (see .env.example)}
+      POSTGRES_DB: arena
+    ports:
+      - "127.0.0.1:54329:5432"
+    volumes:
+      - arena-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U arena -d arena"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+volumes:
+  arena-pg:

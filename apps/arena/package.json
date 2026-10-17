@@ -1,0 +1,17 @@
+{
+  "name": "@arena/arena",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@arena/db": "workspace:*",
+    "@arena/engine-adapter": "workspace:*",
+    "@arena/projector": "workspace:*",
+    "@arena/protocol": "workspace:*",
+    "@arena/stats": "workspace:*",
+    "drizzle-orm": "~0.44.7"
+  }
+}

@@ -1,0 +1,9 @@
+[project]
+name = "arena-oracle-pokerkit"
+version = "0.0.0"
+description = "Dev-only differential test oracle: replays arena hands in PokerKit"
+requires-python = ">=3.12"
+dependencies = ["pokerkit==0.7.7"]
+
+[tool.uv]
+package = false

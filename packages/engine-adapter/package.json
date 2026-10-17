@@ -1,0 +1,15 @@
+{
+  "name": "@arena/engine-adapter",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@arena/protocol": "workspace:*",
+    "@pokertools/engine": "2.1.0",
+    "@pokertools/evaluator": "2.1.0",
+    "@pokertools/types": "2.1.0"
+  }
+}
