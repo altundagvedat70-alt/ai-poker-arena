@@ -6,14 +6,14 @@
  *   pnpm arena:ai smoke                       live: print the estimate only
  *   pnpm arena:ai smoke --confirm             live: one decision per model (6 decisions), capped at $0.05 (--max-usd)
  *   pnpm arena:ai table --mock --hands 20     six agents against the local mock (no cost)
- *   pnpm arena:ai table --live --hands 100 --approved-full-live-run
+ *   pnpm arena:ai table --live --hands 20 --max-usd 0.25 --approved-full-live-run
  *
  * Live commands read OPENROUTER_API_KEY from the environment or .env, and
  * stop with setup instructions if it is missing. The key is never printed.
  * Spending is tracked in .arena/budget-ledger.json across runs.
  */
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import {
   AgentTelemetry,
   BudgetManager,
@@ -150,23 +150,88 @@ function summarize(telemetry: AgentTelemetry, budget: BudgetManager): void {
   );
 }
 
-async function runTable(opts: { live: boolean; hands: number }): Promise<void> {
+/**
+ * Information check: no payload a model receives may contain another seat's
+ * hidden hole cards. Card tokens are matched exactly in the agent view (as
+ * JSON strings) and in the outgoing prompt text (as whitespace-separated
+ * tokens), against the hidden cards of every other seat at that moment.
+ */
+class InformationCheck {
+  viewsChecked = 0;
+  promptsChecked = 0;
+  readonly leaks: string[] = [];
+
+  constructor(private readonly actor: TableActor) {}
+
+  private forbiddenFor(seat: number): Set<string> {
+    const forbidden = new Set<string>();
+    for (const s of this.actor.projectionSource().seats) {
+      if (s.seat !== seat && s.dealtIn && s.holeCards && !s.shownCards) for (const c of s.holeCards) forbidden.add(c);
+    }
+    return forbidden;
+  }
+
+  view(seat: number, view: AgentView): void {
+    this.viewsChecked++;
+    const json = JSON.stringify(view);
+    for (const card of this.forbiddenFor(seat)) if (json.includes(`"${card}"`)) this.leaks.push(`view for seat ${seat} contains ${card}`);
+  }
+
+  /** Called with every request sent to OpenRouter; the acting seat is the actor's open turn. */
+  prompt(messages: { role: string; content: string }[]): void {
+    const seat = this.actor.openTurn?.seat;
+    if (seat === undefined) {
+      this.leaks.push("a request was sent with no open turn");
+      return;
+    }
+    this.promptsChecked++;
+    const forbidden = this.forbiddenFor(seat);
+    for (const m of messages) {
+      if (m.role !== "user" && m.role !== "system") continue;
+      for (const token of m.content.split(/[\s,;:()]+/)) if (forbidden.has(token)) this.leaks.push(`prompt for seat ${seat} contains ${token}`);
+    }
+  }
+}
+
+/** The real client, with every outgoing prompt passed through the information check first. */
+class CheckedClient extends OpenRouterClient {
+  constructor(
+    options: ConstructorParameters<typeof OpenRouterClient>[0],
+    private readonly check: InformationCheck,
+  ) {
+    super(options);
+  }
+
+  override chat(...args: Parameters<OpenRouterClient["chat"]>): ReturnType<OpenRouterClient["chat"]> {
+    this.check.prompt(args[0].messages);
+    return super.chat(...args);
+  }
+}
+
+async function runTable(opts: { live: boolean; hands: number; sessionCapUsd: number | null }): Promise<void> {
   const telemetry = new AgentTelemetry();
   const mock = opts.live ? null : await startMockOpenRouter({ apiKey: "mock-key", costPerRequest: 0.0001 });
+  const cap = opts.sessionCapUsd !== null ? { sessionCapUsd: opts.sessionCapUsd } : {};
   const budget = opts.live
-    ? new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: LIMITS.maxPerDecisionUsd, ledgerPath: LEDGER })
-    : new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: LIMITS.maxPerDecisionUsd });
-  const client = new OpenRouterClient({
-    apiKey: opts.live ? apiKeyOrExit() : "mock-key",
-    ...(mock ? { baseUrl: mock.url } : {}),
-    appTitle: "AI Poker Arena",
-  });
-  const roster = buildRoster({ registry, client, budget, telemetry, timeoutMs: LIMITS.decisionTimeoutMs, dataCollection: "deny" });
+    ? new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: LIMITS.maxPerDecisionUsd, ledgerPath: LEDGER, ...cap })
+    : new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: LIMITS.maxPerDecisionUsd, ...cap });
   const scheduler = new RealScheduler();
+  const tableId = `${opts.live ? "live" : "mock"}-${Date.now()}`;
   const actor = new TableActor(
-    { ...DEFAULT_TABLE_CONFIG, tableId: `${opts.live ? "live" : "mock"}-${Date.now()}`, name: "AI table", agentTimeoutMs: LIMITS.decisionTimeoutMs, interHandMs: 200 },
+    { ...DEFAULT_TABLE_CONFIG, tableId, name: "AI table", agentTimeoutMs: LIMITS.decisionTimeoutMs, interHandMs: 200 },
     { scheduler },
   );
+  const info = new InformationCheck(actor);
+  const client = new CheckedClient(
+    {
+      apiKey: opts.live ? apiKeyOrExit() : "mock-key",
+      ...(mock ? { baseUrl: mock.url } : {}),
+      appTitle: "AI Poker Arena",
+    },
+    info,
+  );
+  const roster = buildRoster({ registry, client, budget, telemetry, timeoutMs: LIMITS.decisionTimeoutMs, dataCollection: "deny" });
+  const modelAt = (seat: number) => roster.occupants[seat]?.modelId ?? `seat ${seat}`;
   // --record: persist hands, events and AI decisions to DATABASE_URL.
   let db: ReturnType<typeof connect> | null = null;
   let recorder: HandRecorder | null = null;
@@ -181,18 +246,57 @@ async function runTable(opts: { live: boolean; hands: number }): Promise<void> {
   }
   let ended = 0;
   let integrity = 0;
+  const audits: { handNo: number; expected: number; actual: number; balanced: boolean }[] = [];
+  const hands: { handNo: number; winners: { model: string; seat: number; amount: number; handRank: string | null }[]; net: Record<string, number> }[] = [];
+  const actions = new Map<string, Map<string, number>>();
+  const topUps = new Map<number, number>();
+  let lastStacks: { seat: number; stack: number }[] = [];
+  let handNo = 0;
+  const outcomes = { applied: 0, stale: 0, rejected: 0 };
   actor.subscribe({
+    event: (env) => {
+      const e = env.event;
+      if (e.type === "HandStarted") handNo = e.handNo;
+      if (e.type === "ActionTaken") {
+        const byKind = actions.get(modelAt(e.seat)) ?? new Map<string, number>();
+        const key = `${e.action}${e.source === "model" ? "" : ` [${e.source}]`}`;
+        byKind.set(key, (byKind.get(key) ?? 0) + 1);
+        actions.set(modelAt(e.seat), byKind);
+      }
+      if (e.type === "HandEnded") {
+        hands.push({
+          handNo,
+          winners: e.winners.map((w) => ({ model: modelAt(w.seat), seat: w.seat, amount: w.amount, handRank: w.handRank })),
+          net: Object.fromEntries(e.net.map((n) => [modelAt(n.seat), n.amount])),
+        });
+        lastStacks = e.stacks;
+      }
+    },
+    turn: (notice) => {
+      if (notice.occupant.kind === "ai") info.view(notice.seat, projectForAgent(actor.projectionSource(), notice.seat));
+    },
+    sessionToppedUp: (record) => topUps.set(record.seat, (topUps.get(record.seat) ?? 0) + 1),
     handEnded: () => {
       ended++;
+      // Chip conservation after every hand (the actor also checks after every command).
+      audits.push({ handNo, ...actor.chipAudit() });
       // Listeners must not call commands inside the transition: defer.
       if (ended >= opts.hands) queueMicrotask(() => actor.pause("hand limit reached"));
     },
     integrityViolation: () => integrity++,
   });
-  const manager = new AgentManager({ actor, scheduler, agentFor: roster.agentFor, minThinkDisplayMs: 0 });
+  const manager = new AgentManager({
+    actor,
+    scheduler,
+    agentFor: roster.agentFor,
+    minThinkDisplayMs: 0,
+    onDecision: (_decision, outcome) => outcomes[outcome]++,
+  });
   manager.start();
   roster.occupants.forEach((occupant, seat) => actor.setSeatPolicy(seat, { refill: occupant }));
   actor.start();
+  let pauseReason = "";
+  actor.subscribe({ event: (env) => env.event.type === "TableStatusChanged" && env.event.status === "paused" && (pauseReason = env.event.reason) });
   while (actor.tableStatus !== "paused") await new Promise((r) => setTimeout(r, 100));
   manager.stop();
   actor.stop();
@@ -203,13 +307,55 @@ async function runTable(opts: { live: boolean; hands: number }): Promise<void> {
     console.log(`Recorded to the database (${recorder.errors.length} write errors).`);
     await db!.close();
   }
-  console.log(`${ended} hands played; chip ledger ${actor.chipAudit().balanced ? "balanced" : "UNBALANCED"}; integrity violations: ${integrity}`);
+
+  const unbalanced = audits.filter((a) => !a.balanced);
+  // A pause requested mid-hand takes effect when the hand ends, so name the cause here.
+  if (ended >= opts.hands) pauseReason = "hand limit reached";
+  else if (telemetry.records.some((r) => r.source === "fallback_budget")) pauseReason = "AI budget exhausted (session cap)";
+  console.log(`\nStopped: ${pauseReason || "?"}`);
+  console.log(`${ended} hands completed; chip audit after every hand: ${audits.length - unbalanced.length}/${audits.length} balanced; integrity violations: ${integrity}`);
+  console.log(
+    `Information check: ${info.viewsChecked} agent views and ${info.promptsChecked} outgoing prompts checked, ${info.leaks.length} leaks${info.leaks.length ? `: ${info.leaks.slice(0, 5).join("; ")}` : ""}`,
+  );
+  console.log(`AI decisions submitted: applied ${outcomes.applied}, stale ${outcomes.stale}, rejected by the actor ${outcomes.rejected}`);
+
+  console.log("\nWinners by hand:");
+  for (const h of hands) {
+    console.log(`  #${h.handNo}: ${h.winners.map((w) => `${w.model} (seat ${w.seat}) +${w.amount}${w.handRank ? ` ${w.handRank}` : ""}`).join(", ")}`);
+  }
+  console.log("\nActions by model (table actions; [source] marks anything not chosen by the model directly):");
+  for (const [model, byKind] of actions) console.log(`  ${model.padEnd(30)} ${[...byKind].map(([k, n]) => `${k} ${n}`).join(", ")}`);
+  console.log("\nChip balances (buy-in " + actor.config.buyIn + "):");
+  for (const { seat, stack } of lastStacks) {
+    const buyIns = 1 + (topUps.get(seat) ?? 0);
+    console.log(`  seat ${seat} ${modelAt(seat).padEnd(30)} stack ${String(stack).padStart(6)}  buy-ins ${buyIns}  net ${stack - buyIns * actor.config.buyIn >= 0 ? "+" : ""}${stack - buyIns * actor.config.buyIn}`);
+  }
+  const latencies = telemetry.records.map((r) => r.latencyMs);
+  const mean = latencies.length ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length) : 0;
+  console.log(`\nAI decisions: ${telemetry.records.length}; mean latency ${mean} ms`);
+  const notable = telemetry.records.filter((r) => r.source !== "model" || r.errorClass || r.attempts > 1);
+  console.log(`Fallbacks, corrections, retries and errors: ${notable.length}`);
+  for (const r of notable) printDecision(r);
   summarize(telemetry, budget);
+
+  // Full per-decision record (no key, no hidden cards beyond the deciding seat's own), gitignored.
+  const out = resolve(ROOT, `.arena/runs/${tableId}.json`);
+  mkdirSync(dirname(out), { recursive: true });
+  writeFileSync(
+    out,
+    JSON.stringify(
+      { tableId, live: opts.live, handsRequested: opts.hands, handsCompleted: ended, stopReason: pauseReason, audits, hands, finalStacks: lastStacks, outcomes, information: { viewsChecked: info.viewsChecked, promptsChecked: info.promptsChecked, leaks: info.leaks }, budget: budget.snapshot(), decisions: telemetry.records },
+      null,
+      2,
+    ),
+  );
+  console.log(`Run record: ${out.slice(ROOT.length + 1)}`);
+  if (unbalanced.length || integrity || info.leaks.length) process.exitCode = 1;
 }
 
-/** Session cap for the smoke test: --max-usd, default $0.05, never above the ledger budget. */
-function smokeCapUsd(): number {
-  const cap = option("max-usd", 0.05);
+/** Session cap from --max-usd (the smoke test defaults to $0.05), never above the ledger budget. */
+function sessionCapUsd(fallback: number): number {
+  const cap = option("max-usd", fallback);
   if (!(cap > 0) || cap > LIMITS.budgetUsd) {
     console.error(`--max-usd must be a positive amount up to $${LIMITS.budgetUsd}`);
     process.exit(2);
@@ -220,7 +366,7 @@ function smokeCapUsd(): number {
 /** One live decision per model, through the full table pipeline. */
 async function smoke(): Promise<void> {
   printEstimates();
-  console.log(`Smoke session cap: $${smokeCapUsd()} (requests that would exceed it are not sent).`);
+  console.log(`Smoke session cap: $${sessionCapUsd(0.05)} (requests that would exceed it are not sent).`);
   if (!flag("confirm")) {
     console.log("\nDry run: no request sent. Re-run with --confirm to make one live decision per model.");
     return;
@@ -228,7 +374,7 @@ async function smoke(): Promise<void> {
   const key = apiKeyOrExit();
   const telemetry = new AgentTelemetry();
   // The smoke test has its own hard cap; spending still counts against the ledger.
-  const budget = new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: LIMITS.maxPerDecisionUsd, ledgerPath: LEDGER, sessionCapUsd: smokeCapUsd() });
+  const budget = new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: LIMITS.maxPerDecisionUsd, ledgerPath: LEDGER, sessionCapUsd: sessionCapUsd(0.05) });
   const client = new OpenRouterClient({ apiKey: key, appTitle: "AI Poker Arena" });
   const roster = buildRoster({ registry, client, budget, telemetry, timeoutMs: LIMITS.decisionTimeoutMs, dataCollection: "deny" });
   const sampled = new Set<string>();
@@ -336,9 +482,13 @@ switch (command) {
         console.error("Live table runs need the owner's explicit approval: add --approved-full-live-run once it is given.");
         process.exit(3);
       }
-      await runTable({ live: true, hands });
+      if (!args.includes("--max-usd")) {
+        console.error("Live table runs need an explicit session cap: add --max-usd <amount>.");
+        process.exit(3);
+      }
+      await runTable({ live: true, hands, sessionCapUsd: sessionCapUsd(LIMITS.budgetUsd) });
     } else if (flag("mock")) {
-      await runTable({ live: false, hands });
+      await runTable({ live: false, hands, sessionCapUsd: args.includes("--max-usd") ? sessionCapUsd(LIMITS.budgetUsd) : null });
     } else {
       throw new Error("Choose --mock or --live");
     }
