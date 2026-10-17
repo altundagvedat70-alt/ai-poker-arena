@@ -5,6 +5,9 @@
  *   pnpm arena:ai estimate                    cost estimates, no network
  *   pnpm arena:ai smoke                       live: print the estimate only
  *   pnpm arena:ai smoke --confirm             live: one decision per model (6 decisions), capped at $0.05 (--max-usd)
+ *   pnpm arena:ai reasoning-probe [--model ID] [--budgets 128,512] [--confirm]
+ *                                             live: check a reasoning token budget is honoured (8 requests, $0.02 cap)
+ *   pnpm arena:ai status [--run ID] [--watch]  live status of the newest (or given) table run
  *   pnpm arena:ai table --mock --hands 20     six agents against the local mock (no cost)
  *   pnpm arena:ai table --live --hands 20 --max-usd 0.25 --approved-full-live-run
  *
@@ -12,13 +15,14 @@
  * stop with setup instructions if it is missing. The key is never printed.
  * Spending is tracked in .arena/budget-ledger.json across runs.
  */
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import {
   AgentTelemetry,
   BudgetManager,
   ModelRegistry,
   OpenRouterClient,
+  PokerAgent,
   buildMessages,
   estimatePromptTokens,
   fallbackIntent,
@@ -32,6 +36,7 @@ import type { AgentView } from "@arena/protocol";
 import { connect, runMigrations } from "@arena/db";
 import { AgentManager, type DecisionMaker } from "../agents/AgentManager";
 import { HandRecorder } from "../recording/HandRecorder";
+import { RunStatusReporter, formatRunStatus, statusFileWriter, type RunStatusSnapshot } from "../runs/RunStatus";
 import { buildRoster } from "../agents/roster";
 import { TableActor } from "../table/TableActor";
 import { FakeScheduler, RealScheduler } from "../table/scheduler";
@@ -285,6 +290,29 @@ async function runTable(opts: { live: boolean; hands: number; sessionCapUsd: num
     },
     integrityViolation: () => integrity++,
   });
+  // Live status for `arena:ai status` (no cards, prompts or credentials; see RunStatus.ts).
+  const statusPath = resolve(ROOT, `.arena/runs/${tableId}.status.json`);
+  const status = new RunStatusReporter({
+    runId: tableId,
+    mode: opts.live ? "live" : "mock",
+    handsRequested: opts.hands,
+    sessionCapUsd: opts.sessionCapUsd,
+    actor,
+    telemetry,
+    budget,
+    modelAt,
+    information: () => ({ viewsChecked: info.viewsChecked, promptsChecked: info.promptsChecked, leaks: info.leaks.length }),
+    write: statusFileWriter(statusPath),
+  });
+  console.log(`Run ${tableId}: follow it with \`pnpm arena:ai status --watch\` (${statusPath.slice(ROOT.length + 1)})`);
+  actor.subscribe({
+    handEnded: () => {
+      const s = status.snapshot();
+      console.log(
+        `hand ${s.completedHands}/${opts.hands} done: decisions ${s.decisions.total}, fallbacks ${s.decisions.fallbacks}, chips ${s.chips.allBalanced ? "balanced" : "IMBALANCED"}, cost reported $${s.cost.reportedUsd.toFixed(5)} / charged $${s.cost.estimatedUsd.toFixed(5)}`,
+      );
+    },
+  });
   const manager = new AgentManager({
     actor,
     scheduler,
@@ -312,6 +340,7 @@ async function runTable(opts: { live: boolean; hands: number; sessionCapUsd: num
   // A pause requested mid-hand takes effect when the hand ends, so name the cause here.
   if (ended >= opts.hands) pauseReason = "hand limit reached";
   else if (telemetry.records.some((r) => r.source === "fallback_budget")) pauseReason = "AI budget exhausted (session cap)";
+  status.finish(ended >= opts.hands ? "completed" : "stopped", pauseReason || "paused");
   console.log(`\nStopped: ${pauseReason || "?"}`);
   console.log(`${ended} hands completed; chip audit after every hand: ${audits.length - unbalanced.length}/${audits.length} balanced; integrity violations: ${integrity}`);
   console.log(
@@ -464,6 +493,114 @@ async function checkModels(): Promise<void> {
   }
 }
 
+/**
+ * Views a model would see on each street, captured from a local table (no
+ * network): every seat checks or calls so the hand reaches the river.
+ */
+function capturedViews(seat: number, streets: string[]): AgentView[] {
+  const scheduler = new FakeScheduler();
+  const actor = new TableActor({ ...DEFAULT_TABLE_CONFIG, tableId: "probe", name: "probe" }, { scheduler });
+  registry.models.forEach((m, s) => actor.setSeatPolicy(s, { refill: { kind: "ai", agentId: `a${s}`, modelId: m.id, label: m.label } }));
+  actor.start();
+  const wanted = [...streets];
+  const views: AgentView[] = [];
+  for (let i = 0; i < 2_000 && wanted.length; i++) {
+    const turn = actor.openTurn;
+    if (!turn) {
+      scheduler.advance(10_000);
+      continue;
+    }
+    const view = projectForAgent(actor.projectionSource(), turn.seat);
+    if (turn.seat === seat && wanted[0] === view.street) {
+      views.push(view);
+      wanted.shift();
+    }
+    const intent = view.legal.canCheck ? { kind: "check" as const } : view.legal.call ? { kind: "call" as const } : fallbackIntent(view.legal);
+    actor.submitAction(turn.seat, intent, { source: "test", turnId: turn.turnId });
+  }
+  actor.stop();
+  return views;
+}
+
+/**
+ * Check that a provider honours a reasoning token budget: send the same
+ * neutral prompts with each budget and compare the reported reasoning tokens.
+ * Not a game: a handful of standalone decisions, capped by --max-usd.
+ */
+async function reasoningProbe(): Promise<void> {
+  const i = args.indexOf("--model");
+  const model = registry.get(i >= 0 ? args[i + 1]! : "qwen/qwen3.8-flash");
+  const j = args.indexOf("--budgets");
+  const budgets = (j >= 0 ? args[j + 1]! : "128,512").split(",").map(Number);
+  if (!model.reasoning.supported || budgets.some((b) => !(Number.isInteger(b) && b > 0))) throw new Error("--budgets must be positive integers, for a reasoning model");
+  const seat = registry.models.indexOf(model);
+  const views = capturedViews(seat, ["preflop", "flop", "turn", "river"]);
+  const configs = budgets.map((b) => ({ ...model, reasoning: { supported: true, effort: null, maxTokens: b } }));
+  const promptTokens = Math.max(...views.map((v) => estimatePromptTokens(buildMessages(v))));
+  const worst = configs.length * views.length * maxRequestCostUsd(model, promptTokens);
+  const cap = sessionCapUsd(0.02);
+  console.log(`${model.id}: ${views.length} views (${views.map((v) => v.street).join(", ")}) × budgets ${budgets.join(", ")} = ${views.length * budgets.length} requests; worst case of first attempts $${worst.toFixed(4)}, session cap $${cap} (retries, if any, also stay under it)`);
+  if (worst > cap) throw new Error("The worst case exceeds the session cap; lower the number of budgets or raise --max-usd");
+  if (!flag("confirm")) {
+    console.log("Dry run: no request sent. Re-run with --confirm.");
+    return;
+  }
+  const key = apiKeyOrExit();
+  const telemetry = new AgentTelemetry();
+  const budget = new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: LIMITS.maxPerDecisionUsd, ledgerPath: LEDGER, sessionCapUsd: cap });
+  const client = new OpenRouterClient({ apiKey: key, appTitle: "AI Poker Arena" });
+  for (const config of configs) {
+    const agent = new PokerAgent(`probe-${config.reasoning.maxTokens}`, config, { client, budget, telemetry, timeoutMs: LIMITS.decisionTimeoutMs, dataCollection: "deny" });
+    for (const [n, view] of views.entries()) {
+      const d = await agent.decide(view, { tableId: "probe", handId: `probe-${n}`, seat, stateVersion: 0, turnId: `probe-${config.reasoning.maxTokens}-${n}` });
+      const r = d.record;
+      console.log(
+        `budget ${String(config.reasoning.maxTokens).padStart(5)}  ${view.street.padEnd(8)} ${d.source.padEnd(16)} ${JSON.stringify(d.intent).padEnd(34)} ${String(r.latencyMs).padStart(6)} ms  reasoning ${String(r.reasoningTokens ?? "?").padStart(5)}  completion ${String(r.completionTokens ?? "?").padStart(5)}  $${r.reportedCostUsd ?? "n/a"}  via ${r.provider ?? "?"}${r.errorClass ? `  ${r.errorClass}` : ""}`,
+      );
+    }
+  }
+  const b = budget.snapshot();
+  console.log(`Spent $${b.spentUsd.toFixed(6)} this ledger in total (reported $${b.reportedUsd.toFixed(6)}); requests ${b.requests}, refused ${b.refused}.`);
+}
+
+/** Print a run's live status: the newest run, or --run ID; --watch follows it until it ends. */
+async function showStatus(): Promise<void> {
+  const dir = resolve(ROOT, ".arena/runs");
+  const i = args.indexOf("--run");
+  const pick = (): string | null => {
+    if (i >= 0) return resolve(dir, `${args[i + 1]}.status.json`);
+    const files = existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith(".status.json")) : [];
+    files.sort((a, b) => statSync(resolve(dir, b)).mtimeMs - statSync(resolve(dir, a)).mtimeMs);
+    return files[0] ? resolve(dir, files[0]) : null;
+  };
+  const path = pick();
+  if (!path || !existsSync(path)) {
+    console.log("No run status found.");
+    return;
+  }
+  let last = "";
+  for (;;) {
+    let snapshot: RunStatusSnapshot;
+    try {
+      snapshot = JSON.parse(readFileSync(path, "utf8")) as RunStatusSnapshot;
+    } catch {
+      await new Promise((r) => setTimeout(r, 100));
+      continue;
+    }
+    if (snapshot.updatedAt !== last) {
+      last = snapshot.updatedAt;
+      console.log(`${formatRunStatus(snapshot)}\n`);
+    }
+    if (!flag("watch") || snapshot.state !== "running") return;
+    const silentMs = Date.now() - Date.parse(snapshot.updatedAt);
+    if (silentMs > 2 * LIMITS.decisionTimeoutMs + 60_000) {
+      console.log(`No update for ${Math.round(silentMs / 1000)} s while "running": the run may have exited without finishing. Check its process.`);
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 1_000));
+  }
+}
+
 switch (command) {
   case "models":
     await checkModels();
@@ -473,6 +610,12 @@ switch (command) {
     break;
   case "smoke":
     await smoke();
+    break;
+  case "status":
+    await showStatus();
+    break;
+  case "reasoning-probe":
+    await reasoningProbe();
     break;
   case "table": {
     const hands = option("hands", 20);
@@ -495,6 +638,6 @@ switch (command) {
     break;
   }
   default:
-    console.error("Commands: models | estimate | smoke [--confirm] | table --mock|--live [--hands N]");
+    console.error("Commands: models | estimate | status [--watch] | smoke [--confirm] | reasoning-probe [--confirm] | table --mock|--live [--hands N]");
     process.exit(1);
 }

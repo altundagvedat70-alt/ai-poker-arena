@@ -175,7 +175,15 @@ export class PokerAgent {
       response_format: { type: "json_schema", json_schema: { name: "poker_action", strict: true, schema: ACTION_JSON_SCHEMA } },
       plugins: [{ id: "response-healing" }],
       provider: { require_parameters: true, allow_fallbacks: true, data_collection: this.deps.dataCollection },
-      ...(m.reasoning.supported ? { reasoning: { exclude: true, ...(m.reasoning.effort ? { effort: m.reasoning.effort } : {}) } } : {}),
+      ...(m.reasoning.supported
+        ? {
+            reasoning: {
+              exclude: true,
+              ...(m.reasoning.effort ? { effort: m.reasoning.effort } : {}),
+              ...(m.reasoning.maxTokens !== undefined ? { max_tokens: m.reasoning.maxTokens } : {}),
+            },
+          }
+        : {}),
       max_tokens: m.maxTokens,
       ...(m.temperature !== undefined ? { temperature: m.temperature } : {}),
       // Abuse isolation per table seat; carries no identity.

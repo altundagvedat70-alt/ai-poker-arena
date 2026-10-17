@@ -65,6 +65,24 @@ describe("PokerAgent", () => {
     expect(d.record).toMatchObject({ attempts: 1, reportedCostUsd: 0.00012, rated: true, provider: "MockProvider" });
   });
 
+  it("sends a reasoning token budget, and only for the model configured with one", async () => {
+    const qwen = registry.get("qwen/qwen3.8-flash");
+    expect(qwen.reasoning).toEqual({ supported: true, effort: null, maxTokens: 512 });
+    // The other five keep the provider's default reasoning (no effort, no budget).
+    for (const m of registry.models.filter((m) => m.id !== qwen.id)) expect(m.reasoning.maxTokens).toBeUndefined();
+    script({ kind: "legal", style: "passive" });
+    const client = new OpenRouterClient({ apiKey: KEY, baseUrl: mock.url });
+    const deps = { client, budget: new BudgetManager({ totalUsd: 5, maxPerDecisionUsd: 0.02 }), telemetry: new AgentTelemetry(), timeoutMs: 3_000, dataCollection: "deny" as const };
+    await new PokerAgent("agent-qwen", qwen, deps).decide(view, ctx);
+    expect(mock.requests.at(-1)!.body.reasoning).toEqual({ exclude: true, max_tokens: 512 });
+  });
+
+  it("rejects a model configured with both a reasoning effort and a budget", () => {
+    const bad = structuredClone(models) as { models: { reasoning: Record<string, unknown> }[] };
+    bad.models[0]!.reasoning = { supported: true, effort: "low", maxTokens: 256 };
+    expect(() => ModelRegistry.fromJson(bad)).toThrow(/effort or reasoning.maxTokens/);
+  });
+
   it("accepts fenced JSON", async () => {
     script({ kind: "fenced" });
     const d = await agent().a.decide(view, ctx);

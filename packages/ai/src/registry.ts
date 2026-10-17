@@ -25,11 +25,19 @@ export const ModelConfigSchema = z.object({
   }),
   /** Completion budget per request, reasoning included. */
   maxTokens: z.number().int().positive(),
-  reasoning: z.object({
-    supported: z.boolean(),
-    /** null = the provider's default effort (plan decision D5). */
-    effort: z.enum(["max", "xhigh", "high", "medium", "low", "minimal", "none"]).nullable(),
-  }),
+  reasoning: z
+    .object({
+      supported: z.boolean(),
+      /** null = the provider's default effort (plan decision D5). */
+      effort: z.enum(["max", "xhigh", "high", "medium", "low", "minimal", "none"]).nullable(),
+      /**
+       * Reasoning token budget (`reasoning.max_tokens`), for models that take a
+       * budget rather than an effort level (catalog `reasoning.supports_max_tokens`).
+       * OpenRouter accepts an effort or a budget, not both.
+       */
+      maxTokens: z.number().int().positive().optional(),
+    })
+    .refine((r) => !(r.effort !== null && r.maxTokens !== undefined), "set reasoning.effort or reasoning.maxTokens, not both"),
   temperature: z.number().min(0).max(2).optional(),
 });
 export type ModelConfig = z.infer<typeof ModelConfigSchema>;

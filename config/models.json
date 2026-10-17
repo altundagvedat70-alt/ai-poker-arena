@@ -94,7 +94,8 @@
       "maxTokens": 4096,
       "reasoning": {
         "supported": true,
-        "effort": null
+        "effort": null,
+        "maxTokens": 512
       }
     },
     {

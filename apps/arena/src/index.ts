@@ -6,3 +6,4 @@ export * from "./recording/recovery";
 export * from "./recording/replay";
 export * from "./agents/AgentManager";
 export * from "./agents/roster";
+export * from "./runs/RunStatus";
