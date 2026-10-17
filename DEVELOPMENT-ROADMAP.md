@@ -185,9 +185,9 @@ The actor emits `TurnStarted`. The AgentRunner builds an `AgentView`, and Decisi
 
 ---
 
-### Status: implemented, mock-verified (2026-10-17)
+### Status: implemented, live-verified on 20 hands (2026-10-17)
 
-Branch `m2/openrouter-agents`. Live smoke test and full run pending: the key is not configured, and the full run needs owner approval. Details are in [M2-VERIFICATION.md](M2-VERIFICATION.md); models are in [MODEL-CONFIGURATION.md](MODEL-CONFIGURATION.md).
+Branch `m2/openrouter-agents`. Live smoke test (6/6 models) and a 20-hand live game passed: chips balanced every hand, no prompt leaks, zero illegal actions, and billing reconciled exactly ($0.0385 in total). Qwen now has a provider-verified 512-token reasoning budget. Open: the ≥ 200-hand live run and Prometheus metrics. See [M2-FINAL-REVIEW.md](M2-FINAL-REVIEW.md), [M2-VERIFICATION.md](M2-VERIFICATION.md) and [MODEL-CONFIGURATION.md](MODEL-CONFIGURATION.md).
 
 Deviations from the plan above:
 
