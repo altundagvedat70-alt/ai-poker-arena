@@ -7,11 +7,15 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
+    "@arena/ai": "workspace:*",
     "@arena/db": "workspace:*",
     "@arena/engine-adapter": "workspace:*",
     "@arena/projector": "workspace:*",
     "@arena/protocol": "workspace:*",
     "@arena/stats": "workspace:*",
     "drizzle-orm": "~0.44.7"
+  },
+  "devDependencies": {
+    "@arena/mock-openrouter": "workspace:*"
   }
 }

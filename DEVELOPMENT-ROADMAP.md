@@ -185,6 +185,18 @@ The actor emits `TurnStarted`. The AgentRunner builds an `AgentView`, and Decisi
 
 ---
 
+### Status: implemented, mock-verified (2026-10-17)
+
+Branch `m2/openrouter-agents`. Live smoke test and full run pending: the key is not configured, and the full run needs owner approval. Details are in [M2-VERIFICATION.md](M2-VERIFICATION.md); models are in [MODEL-CONFIGURATION.md](MODEL-CONFIGURATION.md).
+
+Deviations from the plan above:
+
+- The $0.02 cap applies to a whole decision (all attempts), as the brief asked.
+- The decision timeout is 30 s.
+- The budget ledger persists across runs in `.arena/`.
+
+---
+
 ## M3: Futuristic table and spectator mode
 
 ### Scope

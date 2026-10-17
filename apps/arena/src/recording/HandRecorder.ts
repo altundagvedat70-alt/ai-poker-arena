@@ -2,9 +2,10 @@ import { and, eq } from "drizzle-orm";
 import { schema, type ArenaDb } from "@arena/db";
 import type { EventEnvelope, HandEvent } from "@arena/protocol";
 import { participantFlags } from "@arena/stats";
+import type { DecisionRecord } from "@arena/ai";
 import type { ArenaTableConfig, HandEndRecord, HandStartRecord, SeatSessionRecord, TableListener } from "../table/types";
 
-const { arenaTables, handEvents, handParticipants, hands, seatSessions } = schema;
+const { aiDecisions, arenaTables, handEvents, handParticipants, hands, seatSessions } = schema;
 
 /**
  * Persists a table's hands, events and seat sessions. Listener callbacks only
@@ -146,6 +147,48 @@ export class HandRecorder implements TableListener {
         at: new Date(env.at),
       })),
     );
+  }
+
+  /**
+   * One AI decision. Queued behind the hand's own row (decisions only happen
+   * during a hand), so the foreign key always holds.
+   */
+  aiDecision(r: DecisionRecord): void {
+    this.enqueue(async () => {
+      await this.db.insert(aiDecisions).values({
+        id: `${r.turnId}:${r.agentId}`,
+        handId: r.handId,
+        seatNo: r.seat,
+        modelId: r.modelId,
+        agentId: r.agentId,
+        turnId: r.turnId,
+        street: r.street,
+        stateVersion: r.stateVersion,
+        promptHash: r.promptHash,
+        promptVersion: r.promptVersion,
+        rawContent: r.rawContent,
+        parsed: r.parsed ?? null,
+        finalAction: r.finalIntent,
+        source: r.source,
+        errorClass: r.errorClass,
+        attempts: r.attempts,
+        latencyMs: r.latencyMs,
+        promptTokens: r.promptTokens,
+        completionTokens: r.completionTokens,
+        reasoningTokens: r.reasoningTokens,
+        cachedTokens: r.cachedTokens,
+        costUsd: r.reportedCostUsd,
+        costEstimated: r.reportedCostUsd === null,
+        estimatedCostUsd: r.estimatedCostUsd,
+        reservedUsd: r.reservedUsd,
+        notes: r.notes,
+        publicRationale: r.publicRationale,
+        generationId: r.generationId,
+        servedModel: r.servedModel,
+        provider: r.provider,
+        rated: r.rated,
+      });
+    }, true, "ai_decisions");
   }
 
   handEnded(r: HandEndRecord): void {

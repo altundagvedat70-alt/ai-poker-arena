@@ -218,4 +218,52 @@ describe.skipIf(!available)("persistence (Postgres)", () => {
     }
     expect(checked).toBeGreaterThan(20);
   });
+
+  it("records every AI decision with usage, cost and source, behind its hand row", async () => {
+    const { AgentTelemetry, BudgetManager, ModelRegistry, OpenRouterClient } = await import("@arena/ai");
+    const { startMockOpenRouter } = await import("@arena/mock-openrouter");
+    const { AgentManager, RealScheduler, TableActor, DEFAULT_TABLE_CONFIG, buildRoster } = await import("../src");
+    const models = (await import("../../../config/models.json")).default;
+    const mock = await startMockOpenRouter({ apiKey: "k", costPerRequest: 0.0002 });
+    const telemetry = new AgentTelemetry();
+    const roster = buildRoster({
+      registry: ModelRegistry.fromJson(models),
+      client: new OpenRouterClient({ apiKey: "k", baseUrl: mock.url }),
+      budget: new BudgetManager({ totalUsd: 5, maxPerDecisionUsd: 0.02 }),
+      telemetry,
+      timeoutMs: 2_000,
+      dataCollection: "deny",
+    });
+    const scheduler = new RealScheduler();
+    const actor = new TableActor({ ...DEFAULT_TABLE_CONFIG, tableId: "rec-ai", name: "rec-ai", interHandMs: 1 }, { scheduler });
+    const recorder = new HandRecorder(dbh.db);
+    await recorder.registerTable(actor.config);
+    actor.subscribe(recorder);
+    telemetry.onRecord((r) => recorder.aiDecision(r));
+    let ended = 0;
+    actor.subscribe({ handEnded: () => void (++ended >= 5 && queueMicrotask(() => actor.pause())) });
+    const manager = new AgentManager({ actor, scheduler, agentFor: roster.agentFor, minThinkDisplayMs: 0 });
+    manager.start();
+    roster.occupants.forEach((o, seat) => actor.setSeatPolicy(seat, { refill: o }));
+    actor.start();
+    while (actor.tableStatus !== "paused") await new Promise((r) => setTimeout(r, 10));
+    manager.stop();
+    actor.stop();
+    await manager.idle();
+    await recorder.flush();
+    await mock.close();
+    expect(recorder.errors).toEqual([]);
+
+    const rows = await dbh.db.select().from(schema.aiDecisions);
+    const ours = rows.filter((r) => telemetry.records.some((t) => t.turnId === r.turnId));
+    expect(ours).toHaveLength(telemetry.records.length);
+    for (const row of ours) {
+      expect(row).toMatchObject({ source: "model", costUsd: 0.0002, costEstimated: false, rated: true, promptVersion: "neutral-v1" });
+      expect(row.modelId).toBe(row.servedModel);
+      expect(row.reservedUsd).toBeGreaterThan(0);
+      expect(row.promptTokens).toBeGreaterThan(0);
+      // The prompt itself (with hole cards) is not stored; only its hash.
+      expect(JSON.stringify(row)).not.toContain("Hole:");
+    }
+  });
 });

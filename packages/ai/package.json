@@ -1,0 +1,16 @@
+{
+  "name": "@arena/ai",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@arena/protocol": "workspace:*",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@arena/mock-openrouter": "workspace:*"
+  }
+}

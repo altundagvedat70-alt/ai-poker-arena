@@ -29,7 +29,7 @@ export const DEFAULT_TABLE_CONFIG: Omit<ArenaTableConfig, "tableId" | "name"> = 
   maxSeats: 6,
   buyIn: 10_000,
   humanActionMs: 20_000,
-  agentTimeoutMs: 25_000,
+  agentTimeoutMs: 30_000,
   agentGraceMs: 2_000,
   interHandMs: 4_000,
   disconnectGraceMs: 30_000,

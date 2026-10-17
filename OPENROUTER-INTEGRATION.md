@@ -195,7 +195,7 @@ Per decision we record:
 | `attempts` | 1–2 |
 | `served_model`, `provider` | Response body |
 
-**Budgets:** `CostMeter` holds rolling per-table and global daily USD totals. Before each request it checks:
+**Budgets (as built in M2):** `BudgetManager` reserves each request's worst case before sending it. A decision's attempts together are capped at $0.02, and the run total at $5 (persistent ledger). Settlement uses `usage.cost`; see [M2-VERIFICATION.md §3](M2-VERIFICATION.md#3-budget-controls). The original design follows: `CostMeter` holds rolling per-table and global daily USD totals. Before each request it checks:
 
 ```
 spent + worst_case_estimate(max_tokens × completion price + prompt tokens × prompt price) ≤ cap

@@ -206,6 +206,10 @@ export const aiDecisions = pgTable(
       .references(() => hands.id),
     seatNo: smallint("seat_no").notNull(),
     agentProfileId: text("agent_profile_id").references(() => agentProfiles.id),
+    /** The model requested for the seat (servedModel says who answered). */
+    modelId: text("model_id"),
+    agentId: text("agent_id"),
+    turnId: text("turn_id"),
     street: text("street").notNull(),
     stateVersion: integer("state_version").notNull(),
     promptHash: text("prompt_hash").notNull(),
@@ -221,15 +225,23 @@ export const aiDecisions = pgTable(
     completionTokens: integer("completion_tokens"),
     reasoningTokens: integer("reasoning_tokens"),
     cachedTokens: integer("cached_tokens"),
+    /** OpenRouter-reported cost (`usage.cost`), summed over attempts. */
     costUsd: real("cost_usd"),
     costEstimated: boolean("cost_estimated").notNull().default(false),
+    /** Our estimate from reported tokens and configured prices. */
+    estimatedCostUsd: real("estimated_cost_usd"),
+    /** Conservative pre-request reservation(s). */
+    reservedUsd: real("reserved_usd"),
+    notes: jsonb("notes"),
+    /** The model's stated rationale: generated text, not internal reasoning. Published only after the hand. */
+    publicRationale: text("public_rationale"),
     generationId: text("generation_id"),
     servedModel: text("served_model"),
     provider: text("provider"),
     rated: boolean("rated").notNull().default(false),
     createdAt: createdAt(),
   },
-  (t) => [index("ai_decisions_profile_idx").on(t.agentProfileId, t.createdAt)],
+  (t) => [index("ai_decisions_profile_idx").on(t.agentProfileId, t.createdAt), index("ai_decisions_model_idx").on(t.modelId, t.createdAt)],
 );
 
 export const adminCommands = pgTable("admin_commands", {

@@ -9,7 +9,8 @@
     "sim": "tsx tools/sim/src/run.ts",
     "oracle": "tsx tools/oracle-pokerkit/src/differential.ts",
     "db:up": "docker-compose up -d postgres",
-    "db:migrate": "tsx --env-file=.env packages/db/src/migrate-cli.ts"
+    "db:migrate": "tsx --env-file=.env packages/db/src/migrate-cli.ts",
+    "arena:ai": "tsx apps/arena/src/cli/arena-ai.ts"
   },
   "engines": {
     "node": ">=22"

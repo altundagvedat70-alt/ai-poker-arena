@@ -36,7 +36,7 @@ const forbidden = (dir: string, pattern: RegExp) =>
 
 describe("architecture boundaries", () => {
   it("keeps the poker engine behind the adapter", () => {
-    const outside = ["packages/protocol", "packages/projector", "packages/stats", "packages/db", "apps/arena/src", "tools/sim/src"];
+    const outside = ["packages/protocol", "packages/projector", "packages/stats", "packages/db", "packages/ai", "apps/arena/src", "tools/sim/src", "tools/mock-openrouter/src"];
     expect(outside.flatMap((d) => forbidden(d, /^@pokertools\//))).toEqual([]);
   });
 
@@ -47,6 +47,11 @@ describe("architecture boundaries", () => {
         .map((file) => relative(root, file)),
     );
     expect(uses).toEqual([]);
+  });
+
+  it("keeps the AI layer away from the engine, the adapter and the database", () => {
+    // Agents see only AgentView (protocol); they cannot reach game state or storage.
+    expect(forbidden("packages/ai/src", /^(@pokertools\/|@arena\/(engine-adapter|db|projector|arena)$)/)).toEqual([]);
   });
 
   it("keeps projectors pure over protocol types", () => {

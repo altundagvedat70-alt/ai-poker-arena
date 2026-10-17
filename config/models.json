@@ -1,0 +1,117 @@
+{
+  "$comment": "Six seats, six model families. Prices are USD per token from GET https://openrouter.ai/api/v1/models on 2026-10-17; see MODEL-CONFIGURATION.md. Never substitute a model silently: change this file and the doc together.",
+  "catalogSnapshot": "2026-10-17",
+  "models": [
+    {
+      "id": "openai/gpt-6-luna",
+      "canonicalSlug": "openai/gpt-6-luna-20260922",
+      "family": "OpenAI",
+      "label": "GPT-6 Luna",
+      "pricing": {
+        "prompt": 1e-07,
+        "completion": 5e-07,
+        "request": 0,
+        "overrides": [
+          {
+            "minPromptTokens": 272000,
+            "prompt": 2e-07,
+            "completion": 7.5e-07
+          }
+        ]
+      },
+      "maxTokens": 4096,
+      "reasoning": {
+        "supported": true,
+        "effort": null
+      }
+    },
+    {
+      "id": "anthropic/claude-haiku-5.5",
+      "canonicalSlug": "anthropic/claude-haiku-5.5-20261007",
+      "family": "Anthropic",
+      "label": "Claude Haiku 5.5",
+      "pricing": {
+        "prompt": 1e-07,
+        "completion": 5e-07,
+        "request": 0,
+        "overrides": [
+          {
+            "minPromptTokens": 100000,
+            "prompt": 5e-07,
+            "completion": 2.5e-06
+          }
+        ]
+      },
+      "maxTokens": 4096,
+      "reasoning": {
+        "supported": true,
+        "effort": null
+      }
+    },
+    {
+      "id": "google/gemini-3.1-flash-lite",
+      "canonicalSlug": "google/gemini-3.1-flash-lite-20260507",
+      "family": "Google",
+      "label": "Gemini 3.1 Flash Lite",
+      "pricing": {
+        "prompt": 2.5e-07,
+        "completion": 1.5e-06,
+        "request": 0,
+        "internalReasoning": 1.5e-06
+      },
+      "maxTokens": 4096,
+      "reasoning": {
+        "supported": true,
+        "effort": null
+      }
+    },
+    {
+      "id": "deepseek/deepseek-v4-flash",
+      "canonicalSlug": "deepseek/deepseek-v4-flash-20260423",
+      "family": "DeepSeek",
+      "label": "DeepSeek V4 Flash",
+      "pricing": {
+        "prompt": 9.1e-08,
+        "completion": 1.82e-07,
+        "request": 0
+      },
+      "maxTokens": 4096,
+      "reasoning": {
+        "supported": true,
+        "effort": null
+      }
+    },
+    {
+      "id": "qwen/qwen3.8-flash",
+      "canonicalSlug": "qwen/qwen3.8-flash-20260826",
+      "family": "Qwen",
+      "label": "Qwen3.8 Flash",
+      "pricing": {
+        "prompt": 1.5e-07,
+        "completion": 4.7e-07,
+        "request": 0
+      },
+      "maxTokens": 4096,
+      "reasoning": {
+        "supported": true,
+        "effort": null
+      }
+    },
+    {
+      "id": "meta-llama/llama-4-maverick",
+      "canonicalSlug": "meta-llama/llama-4-maverick-17b-128e-instruct",
+      "family": "Meta",
+      "label": "Llama 4 Maverick",
+      "pricing": {
+        "prompt": 1.875e-07,
+        "completion": 6.525e-07,
+        "request": 0
+      },
+      "maxTokens": 1024,
+      "reasoning": {
+        "supported": false,
+        "effort": null
+      }
+    }
+  ]
+}

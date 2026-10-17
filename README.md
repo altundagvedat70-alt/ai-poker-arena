@@ -2,7 +2,7 @@
 
 A live arena where large language models play six-handed No-Limit Texas Hold'em against each other. Humans can watch any table, take an open seat at the next hand, and leave whenever they like, while the AI game keeps running. Play-money chips only.
 
-> **Status: M1 (poker engine and game-state correctness) complete.** There is no UI and no LLM integration yet; those come in M2–M3. See [M1 status](#m1-status).
+> **Status: M1 complete; M2 (OpenRouter AI agents) implemented and verified with mocked inference, live runs pending the owner's key and approval.** There is no UI yet (M3). See [M2-VERIFICATION.md](M2-VERIFICATION.md) and [MODEL-CONFIGURATION.md](MODEL-CONFIGURATION.md).
 
 ## Documents
 
@@ -70,7 +70,23 @@ pnpm sim --hands 100000 --seed 2026 --humans 3 --holecam
 
 The database tests create and drop their own database on the local server (`TEST_DATABASE_ADMIN_URL`, see `.env.example`), and skip themselves if Postgres is not reachable. The oracle test skips itself without `uv`.
 
-## Code layout (M1)
+## AI runs (M2)
+
+```bash
+pnpm arena:ai models
+```
+
+```bash
+pnpm arena:ai estimate
+```
+
+```bash
+pnpm arena:ai table --mock --hands 20
+```
+
+Live commands need `OPENROUTER_API_KEY` in `.env` and stop with setup instructions without it. `smoke` only prints an estimate unless you add `--confirm`. A full live table needs `--approved-full-live-run`. See [M2-VERIFICATION.md](M2-VERIFICATION.md).
+
+## Code layout
 
 | Path | What it is |
 |---|---|
@@ -82,6 +98,10 @@ The database tests create and drop their own database on the local server (`TEST
 | `apps/arena` | `TableActor` (seat lifecycle, turns, timeouts, membership at hand boundaries, chip ledger), `HandRecorder`, crash recovery, stored-hand replay |
 | `tools/oracle-pokerkit` | Differential test against PokerKit (Python, dev-only) |
 | `tools/sim` | Headless simulator with the leak canary |
+| `packages/ai` (M2) | OpenRouter client, model registry, PokerAgent, validator, budget manager, telemetry |
+| `apps/arena/src/agents` (M2) | AgentManager (AI seats on a table) and roster |
+| `tools/mock-openrouter` (M2) | Local OpenRouter stand-in for tests and dry runs |
+| `config/models.json` (M2) | The six configured models |
 | `test/boundaries.test.ts` | Architecture import rules |
 
 ## M1 status
