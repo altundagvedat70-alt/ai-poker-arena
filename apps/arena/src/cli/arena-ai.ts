@@ -4,7 +4,7 @@
  *   pnpm arena:ai models                      check config/models.json against the live catalog (no key needed)
  *   pnpm arena:ai estimate                    cost estimates, no network
  *   pnpm arena:ai smoke                       live: print the estimate only
- *   pnpm arena:ai smoke --confirm             live: one decision per model (6 decisions)
+ *   pnpm arena:ai smoke --confirm             live: one decision per model (6 decisions), capped at $0.05 (--max-usd)
  *   pnpm arena:ai table --mock --hands 20     six agents against the local mock (no cost)
  *   pnpm arena:ai table --live --hands 100 --approved-full-live-run
  *
@@ -207,16 +207,28 @@ async function runTable(opts: { live: boolean; hands: number }): Promise<void> {
   summarize(telemetry, budget);
 }
 
+/** Session cap for the smoke test: --max-usd, default $0.05, never above the ledger budget. */
+function smokeCapUsd(): number {
+  const cap = option("max-usd", 0.05);
+  if (!(cap > 0) || cap > LIMITS.budgetUsd) {
+    console.error(`--max-usd must be a positive amount up to $${LIMITS.budgetUsd}`);
+    process.exit(2);
+  }
+  return cap;
+}
+
 /** One live decision per model, through the full table pipeline. */
 async function smoke(): Promise<void> {
   printEstimates();
+  console.log(`Smoke session cap: $${smokeCapUsd()} (requests that would exceed it are not sent).`);
   if (!flag("confirm")) {
     console.log("\nDry run: no request sent. Re-run with --confirm to make one live decision per model.");
     return;
   }
   const key = apiKeyOrExit();
   const telemetry = new AgentTelemetry();
-  const budget = new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: LIMITS.maxPerDecisionUsd, ledgerPath: LEDGER });
+  // The smoke test has its own hard cap; spending still counts against the ledger.
+  const budget = new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: LIMITS.maxPerDecisionUsd, ledgerPath: LEDGER, sessionCapUsd: smokeCapUsd() });
   const client = new OpenRouterClient({ apiKey: key, appTitle: "AI Poker Arena" });
   const roster = buildRoster({ registry, client, budget, telemetry, timeoutMs: LIMITS.decisionTimeoutMs, dataCollection: "deny" });
   const sampled = new Set<string>();

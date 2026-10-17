@@ -25,6 +25,12 @@ export interface BudgetConfig {
   maxPerDecisionUsd: number;
   /** Persist spending across processes. Omit for an in-memory budget (tests). */
   ledgerPath?: string;
+  /**
+   * Optional lower limit for this process only (for example a $0.05 smoke
+   * test), applied on top of the ledger total. Spending still counts against
+   * the ledger as usual.
+   */
+  sessionCapUsd?: number;
 }
 
 export interface Reservation {
@@ -77,10 +83,12 @@ export interface BudgetSnapshot {
 export class BudgetManager {
   private readonly open = new Map<number, Reservation & { nano: number }>();
   private nextId = 1;
+  private sessionSpentNano = 0;
   private ledger: Ledger;
 
   constructor(readonly config: BudgetConfig) {
     if (!(config.totalUsd > 0) || !(config.maxPerDecisionUsd > 0)) throw new Error("Budget amounts must be positive");
+    if (config.sessionCapUsd !== undefined && !(config.sessionCapUsd > 0)) throw new Error("Budget amounts must be positive");
     this.ledger = this.load() ?? {
       version: 2,
       totalNano: toNano(config.totalUsd),
@@ -108,7 +116,10 @@ export class BudgetManager {
   }
 
   private get remainingNano(): number {
-    return this.ledger.totalNano - this.ledger.spentNano - this.heldNano;
+    const held = this.heldNano;
+    const ledgerLeft = this.ledger.totalNano - this.ledger.spentNano - held;
+    if (this.config.sessionCapUsd === undefined) return ledgerLeft;
+    return Math.min(ledgerLeft, toNano(this.config.sessionCapUsd) - this.sessionSpentNano - held);
   }
 
   /** Money not yet spent or held by open reservations. */
@@ -182,6 +193,7 @@ export class BudgetManager {
     // worst case); if it does (for example a price change), record it.
     if (spent > open.nano) this.ledger.overrunNano += spent - open.nano;
     this.ledger.spentNano += spent;
+    this.sessionSpentNano += spent;
     this.ledger.requests++;
     this.save();
     return toUsd(spent);

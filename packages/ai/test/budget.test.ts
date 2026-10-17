@@ -73,6 +73,21 @@ describe("BudgetManager", () => {
     expect(b.reserve("m", 0.000000001)).toMatchObject({ ok: false, reason: "insufficient_budget" });
   });
 
+  it("applies a session cap on top of the ledger total, and still charges the ledger", () => {
+    const b = new BudgetManager({ totalUsd: 5, maxPerDecisionUsd: 0.02, sessionCapUsd: 0.05 });
+    for (let i = 0; i < 2; i++) {
+      const r = b.reserve("m", 0.02);
+      expect(r.ok).toBe(true);
+      if (r.ok) b.settle(r.reservation, { reportedUsd: 0.02 });
+    }
+    const held = b.reserve("m", 0.008);
+    expect(held.ok).toBe(true);
+    // $0.04 spent + $0.008 held leaves $0.002 under the $0.05 session cap.
+    expect(b.reserve("m", 0.003)).toMatchObject({ ok: false, reason: "insufficient_budget" });
+    expect(b.reserve("m", 0.002).ok).toBe(true);
+    expect(b.snapshot()).toMatchObject({ totalUsd: 5, spentUsd: 0.04 });
+  });
+
   it("never lets settled spending exceed the total when reservations are honoured", () => {
     const b = new BudgetManager({ totalUsd: 0.1, maxPerDecisionUsd: 0.02 });
     let refused = 0;
