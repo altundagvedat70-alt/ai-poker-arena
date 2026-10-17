@@ -24,6 +24,10 @@ export interface ModelRunStats {
   timeouts: number;
   errors: number;
   meanLatencyMs: number;
+  /** Reported cost where available, otherwise the estimate. */
+  costUsd: number;
+  /** Net chips won or lost in completed hands. */
+  netChips: number;
 }
 
 export interface RunStatusSnapshot {
@@ -87,6 +91,14 @@ export class RunStatusReporter {
   private lastAction: RunStatusSnapshot["lastAction"] = null;
   private lastDecision: RunStatusSnapshot["lastDecision"] = null;
   private readonly byModel = new Map<string, ModelRunStats & { latencyTotal: number }>();
+  private stats(model: string): ModelRunStats & { latencyTotal: number } {
+    let s = this.byModel.get(model);
+    if (!s) {
+      s = { decisions: 0, model: 0, fallbacks: 0, timeouts: 0, errors: 0, meanLatencyMs: 0, costUsd: 0, netChips: 0, latencyTotal: 0 };
+      this.byModel.set(model, s);
+    }
+    return s;
+  }
   private audits = 0;
   private allBalanced = true;
   private lastAudit: RunStatusSnapshot["chips"]["last"] = null;
@@ -114,6 +126,8 @@ export class RunStatusReporter {
             allIn: e.allIn,
             source: e.source,
           };
+        } else if (e.type === "HandEnded") {
+          for (const n of e.net) this.stats(o.modelAt(n.seat)).netChips += n.amount;
         } else if (e.type === "TableStatusChanged" && e.status === "paused" && this.state === "running") {
           // The runner names the final cause in finish(); keep the table's reason meanwhile.
           this.stopReason = e.reason;
@@ -139,15 +153,15 @@ export class RunStatusReporter {
   }
 
   private onDecision(r: DecisionRecord): void {
-    const s = this.byModel.get(r.modelId) ?? { decisions: 0, model: 0, fallbacks: 0, timeouts: 0, errors: 0, meanLatencyMs: 0, latencyTotal: 0 };
+    const s = this.stats(r.modelId);
     s.decisions++;
+    s.costUsd = Math.round((s.costUsd + (r.reportedCostUsd ?? r.estimatedCostUsd ?? 0)) * 1e9) / 1e9;
     if (r.source === "model" || r.source === "corrected") s.model++;
     else s.fallbacks++;
     if (r.errorClass === "timeout") s.timeouts++;
     if (r.errorClass) s.errors++;
     s.latencyTotal += r.latencyMs;
     s.meanLatencyMs = Math.round(s.latencyTotal / s.decisions);
-    this.byModel.set(r.modelId, s);
     this.lastDecision = { model: r.modelId, source: r.source, latencyMs: r.latencyMs, errorClass: r.errorClass };
     this.changed(false);
   }
@@ -247,7 +261,8 @@ export function formatRunStatus(s: RunStatusSnapshot): string {
     `Cost: reported $${s.cost.reportedUsd.toFixed(6)}, charged to budget $${s.cost.estimatedUsd.toFixed(6)}${s.cost.sessionCapUsd !== null ? ` of $${s.cost.sessionCapUsd} cap` : ""}; requests ${s.cost.requests}, refused ${s.cost.refused}`,
     "By model:",
     ...Object.entries(s.decisions.byModel).map(
-      ([m, v]) => `  ${m.padEnd(30)} decisions ${String(v.decisions).padStart(3)}  model ${String(v.model).padStart(3)}  fallbacks ${v.fallbacks}  timeouts ${v.timeouts}  errors ${v.errors}  mean ${v.meanLatencyMs} ms`,
+      ([m, v]) =>
+        `  ${m.padEnd(30)} decisions ${String(v.decisions).padStart(3)}  model ${String(v.model).padStart(3)}  fallbacks ${v.fallbacks}  timeouts ${v.timeouts}  errors ${v.errors}  mean ${v.meanLatencyMs} ms  net ${v.netChips >= 0 ? "+" : ""}${v.netChips}  $${v.costUsd.toFixed(6)}`,
     ),
   ];
   return lines.filter(Boolean).join("\n");

@@ -58,6 +58,11 @@ describe("architecture boundaries", () => {
     expect(forbidden("packages/projector/src", /^@arena\/(?!protocol$)/)).toEqual([]);
   });
 
+  it("keeps the web app on the protocol package only (no engine, AI, database or server code)", () => {
+    // The browser bundle can only ever see what the live protocol allows.
+    expect(forbidden("apps/web/src", /^(@pokertools\/|@arena\/(?!protocol$)|ws$|pg$|drizzle-orm|node:)/)).toEqual([]);
+  });
+
   it("keeps the protocol package free of server code", () => {
     expect(forbidden("packages/protocol/src", /^@arena\//)).toEqual([]);
     expect(forbidden("packages/protocol/src", /^node:/)).toEqual([]);

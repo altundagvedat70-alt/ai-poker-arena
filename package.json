@@ -10,12 +10,17 @@
     "oracle": "tsx tools/oracle-pokerkit/src/differential.ts",
     "db:up": "docker-compose up -d postgres",
     "db:migrate": "tsx --env-file=.env packages/db/src/migrate-cli.ts",
-    "arena:ai": "tsx apps/arena/src/cli/arena-ai.ts"
+    "arena:ai": "tsx apps/arena/src/cli/arena-ai.ts",
+    "arena:server": "tsx apps/arena/src/server/main.ts",
+    "arena:dev": "tsx scripts/dev.ts",
+    "typecheck:web": "pnpm --filter @arena/web typecheck",
+    "test:e2e": "playwright test"
   },
   "engines": {
     "node": ">=22"
   },
   "devDependencies": {
+    "@playwright/test": "1.63.0",
     "@types/node": "^22.20.5",
     "fast-check": "^3.23.2",
     "tsx": "^4.23.15",

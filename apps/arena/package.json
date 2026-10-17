@@ -13,9 +13,11 @@
     "@arena/projector": "workspace:*",
     "@arena/protocol": "workspace:*",
     "@arena/stats": "workspace:*",
-    "drizzle-orm": "~0.44.7"
+    "drizzle-orm": "~0.44.7",
+    "ws": "8.22.0",
+    "@arena/mock-openrouter": "workspace:*"
   },
   "devDependencies": {
-    "@arena/mock-openrouter": "workspace:*"
+    "@types/ws": "8.18.2"
   }
 }

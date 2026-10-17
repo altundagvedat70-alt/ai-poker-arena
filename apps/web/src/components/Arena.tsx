@@ -1,0 +1,435 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { LIVE_CONFIRMATION_PHRASE, type HandResult, type Quote, type SpectatorView } from "@arena/protocol";
+import { AnimationQueue } from "@/lib/live/animation";
+import { chips, seconds, usd } from "@/lib/live/format";
+import { initialState, reduce } from "@/lib/live/reducer";
+import { ArenaSocket } from "@/lib/live/socket";
+import { Rail } from "./Rail";
+import { Starfield } from "./Starfield";
+import { Table, type Playing } from "./Table";
+
+/*
+ * The spectator page. State comes only from the arena's spectator socket
+ * (public events and spectator views); the table displays views committed by
+ * the animation queue, so every animation is a real event and every number
+ * shown is one the server sent. Operator controls go through this app's own
+ * server routes, which hold the operator token; nothing here can start a
+ * billable run without the explicit confirmation flow below.
+ */
+
+async function control(path: string, init?: RequestInit): Promise<{ ok: boolean; body: Record<string, unknown> }> {
+  const res = await fetch(path, { ...init, headers: { "content-type": "application/json", "x-arena-operator": "1", ...(init?.headers ?? {}) }, cache: "no-store" });
+  let body: Record<string, unknown> = {};
+  try {
+    body = (await res.json()) as Record<string, unknown>;
+  } catch {
+    // Non-JSON error page.
+  }
+  return { ok: res.ok, body };
+}
+
+export function Arena({ wsUrl }: { wsUrl: string }) {
+  const [state, dispatch] = useReducer(reduce, initialState);
+  const [displayed, setDisplayed] = useState<SpectatorView | null>(null);
+  const [playing, setPlaying] = useState<Playing | null>(null);
+  const [reducedMotion, setReducedMotion] = useState(false);
+  const [notice, setNotice] = useState<{ text: string; tone: "info" | "error" } | null>(null);
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const socketRef = useRef<ArenaSocket | null>(null);
+  const queueRef = useRef<AnimationQueue | null>(null);
+  const playId = useRef(0);
+  const tableRef = useRef<HTMLDivElement>(null);
+  const runIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    setReducedMotion(mq.matches);
+    const on = () => setReducedMotion(mq.matches);
+    mq.addEventListener("change", on);
+    return () => mq.removeEventListener("change", on);
+  }, []);
+
+  useEffect(() => {
+    const queue = new AnimationQueue({
+      onPlay: (cue, durationMs) => setPlaying({ cue, durationMs, id: ++playId.current }),
+      onCommit: (view) => {
+        if (view) setDisplayed(view);
+        setPlaying(null);
+      },
+      hidden: () => document.hidden,
+      reducedMotion: () => window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+    });
+    queueRef.current = queue;
+    const socket = new ArenaSocket(wsUrl, {
+      onConnection: (connection) => dispatch({ type: "connection", connection }),
+      onMessage: (message) => {
+        dispatch({ type: "message", message, now: Date.now() });
+        if (message.type === "snapshot") {
+          runIdRef.current = message.run?.runId ?? null;
+          queue.reset(message.view);
+        } else if (message.type === "run" && message.run.runId !== runIdRef.current) {
+          runIdRef.current = message.run.runId;
+          queue.reset(null);
+        } else if (message.type === "event") {
+          queue.push(message.event, message.view, message.seq);
+        }
+      },
+    });
+    socketRef.current = socket;
+    socket.start();
+    // Diagnostics for tests and operators (counters only; no game data).
+    (window as unknown as { __arena?: unknown }).__arena = {
+      get queue() {
+        return { ...queue.stats, backlog: queue.backlog, displayedVersion: queue.displayed?.stateVersion ?? null };
+      },
+      get socket() {
+        return { ...socket.stats };
+      },
+    };
+    const onVisible = () => {
+      if (document.hidden) queue.fastForward();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      socket.stop();
+      queue.dispose();
+    };
+  }, [wsUrl]);
+
+  const run = state.run;
+  const roster = run?.roster ?? [];
+  const phase = run?.phase ?? null;
+  const active = run !== null && phase !== "finished";
+  // The result of the hand the table is *displaying* (the reducer may already hold later hands).
+  const lastResult: HandResult | null = displayed ? (state.hands.find((h) => h.handId === displayed.handId) ?? null) : null;
+  const status = state.status;
+  const announce = state.log.at(-1)?.text ?? "";
+
+  const act = useCallback(async (action: "pause" | "resume" | "stop") => {
+    setBusy(true);
+    const r = await control(`/api/control/${action}`, { method: "POST", body: "{}" });
+    setBusy(false);
+    setNotice(r.ok ? { text: action === "pause" ? "Pausing after the current hand." : action === "stop" ? "Stopping after the current hand." : "Resumed.", tone: "info" } : { text: String(r.body.error ?? "Request failed"), tone: "error" });
+  }, []);
+
+  const watchLive = useCallback(() => {
+    socketRef.current?.reconnectNow();
+    queueRef.current?.fastForward();
+    tableRef.current?.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "center" });
+  }, [reducedMotion]);
+
+  const idleMessage = useMemo(() => {
+    if (state.connection !== "live" && !displayed) return state.connection === "connecting" ? "Connecting to the arena…" : "The arena server is not reachable. Retrying…";
+    if (!run) return "No game is running. Start an AI game, or stay: the table appears here when one begins.";
+    if (!displayed || displayed.handNo === 0) return phase === "finished" ? null : "Seating six models…";
+    return null;
+  }, [state.connection, displayed, run, phase]);
+
+  const totalCost = status ? status.cost.reportedUsd : 0;
+  const meanLatency = useMemo(() => {
+    const models = status ? Object.values(status.decisions.byModel) : [];
+    const n = models.reduce((a, m) => a + m.decisions, 0);
+    return n ? models.reduce((a, m) => a + m.meanLatencyMs * m.decisions, 0) / n : null;
+  }, [status]);
+
+  return (
+    <div className="arena">
+      <Starfield />
+      <header className="topbar">
+        <div className="brand">
+          <svg viewBox="0 0 40 40" className="brand__mark" aria-hidden="true">
+            <circle cx="20" cy="20" r="17" />
+            <ellipse cx="20" cy="20" rx="17" ry="7" transform="rotate(-28 20 20)" />
+            <circle cx="20" cy="20" r="3" className="brand__core" />
+          </svg>
+          <div>
+            <h1 className="brand__title">AI Poker Arena</h1>
+            <p className="brand__sub">Deep Field I · six models · No-Limit Hold&apos;em 50/100</p>
+          </div>
+        </div>
+
+        <div className="status-cluster" aria-live="polite">
+          <span className={`pill pill--${run?.mode ?? "idle"}`} data-testid="mode-pill">
+            {run ? (run.mode === "live" ? "LIVE · OpenRouter" : "PRACTICE · simulated decisions") : "IDLE"}
+          </span>
+          <span className="pill pill--quiet num" data-testid="hand-counter">
+            {status ? `Hand ${status.currentHand?.handNo ?? status.completedHands} · ${status.completedHands}/${status.handsRequested} done` : "No hand"}
+          </span>
+          <span className="pill pill--quiet" data-testid="phase">
+            {phase ? phaseText(phase, run?.finishReason ?? null) : "waiting"}
+          </span>
+          <span className={`conn conn--${state.connection}`} data-testid="connection">
+            <span className="conn__dot" aria-hidden="true" />
+            {state.connection === "live" ? "Connected" : state.connection === "connecting" ? "Connecting" : state.connection === "reconnecting" ? "Reconnecting…" : "Offline"}
+          </span>
+        </div>
+
+        <nav className="controls" aria-label="Game controls">
+          <button className="btn btn--primary" onClick={() => setDialogOpen(true)} disabled={active || busy} data-testid="start">
+            Start AI Game
+          </button>
+          <button className="btn" onClick={() => act("pause")} disabled={phase !== "running" || busy} data-testid="pause">
+            Pause after hand
+          </button>
+          <button className="btn" onClick={() => act("resume")} disabled={phase !== "paused" || busy} data-testid="resume">
+            Resume
+          </button>
+          <button className="btn" onClick={() => act("stop")} disabled={!active || phase === "stopping" || busy} data-testid="stop">
+            Stop after hand
+          </button>
+          <button className="btn btn--ghost" onClick={watchLive} data-testid="watch">
+            Watch Live
+          </button>
+        </nav>
+      </header>
+
+      {notice && (
+        <div className={`notice notice--${notice.tone}`} role={notice.tone === "error" ? "alert" : "status"}>
+          {notice.text}
+          <button className="notice__close" onClick={() => setNotice(null)} aria-label="Dismiss">
+            ×
+          </button>
+        </div>
+      )}
+      {state.connection === "reconnecting" && displayed && (
+        <div className="notice notice--info" role="status">
+          Reconnecting… the table will resynchronize automatically.
+        </div>
+      )}
+
+      <main className="main">
+        <div className="table-col" ref={tableRef}>
+          <Table
+            view={displayed}
+            roster={roster}
+            playing={playing}
+            lastResult={lastResult}
+            telemetry={state.telemetry}
+            lastAction={state.lastAction}
+            turn={state.turn}
+            serverOffsetMs={state.serverOffsetMs}
+            idleMessage={idleMessage}
+            reducedMotion={reducedMotion}
+          />
+          <div className="specbar">
+            <div className="specbar__stats">
+              <Stat label="Hand" value={displayed ? `#${displayed.handNo}` : "—"} testId="stat-hand" />
+              <Stat label="Table" value={displayed ? displayed.status.replace(/_/g, " ") : "—"} />
+              <Stat label="API cost (reported)" value={usd(totalCost)} testId="stat-cost" />
+              <Stat label="Charged to budget" value={status ? `${usd(status.cost.estimatedUsd)}${run?.mode === "live" && status.cost.sessionCapUsd !== null ? ` of $${status.cost.sessionCapUsd}` : ""}` : "—"} />
+              <Stat label="Mean latency" value={seconds(meanLatency)} />
+              <Stat label="Fallbacks" value={status ? String(status.decisions.fallbacks) : "—"} warn={Boolean(status && status.decisions.fallbacks > 0)} />
+              <Stat label="Chips" value={status ? (status.chips.allBalanced ? "balanced" : "IMBALANCE") : "—"} warn={Boolean(status && !status.chips.allBalanced)} />
+            </div>
+            <div className="seat-cta">
+              <button className="btn btn--seat" disabled aria-disabled="true" aria-describedby="seat-note" data-testid="take-seat">
+                Take a Seat
+              </button>
+              <span id="seat-note" className="seat-cta__note">
+                Human play opens in M4
+              </span>
+            </div>
+          </div>
+        </div>
+        <Rail log={state.log} roster={roster} status={status} hands={state.hands} view={displayed} />
+      </main>
+
+      <div className="sr-only" aria-live="polite">
+        {announce}
+      </div>
+
+      {dialogOpen && (
+        <StartDialog
+          onClose={() => setDialogOpen(false)}
+          onStarted={(text) => {
+            setDialogOpen(false);
+            setNotice({ text, tone: "info" });
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function phaseText(phase: string, reason: string | null): string {
+  switch (phase) {
+    case "running":
+      return "running";
+    case "pausing":
+      return "pausing after this hand";
+    case "paused":
+      return "paused";
+    case "stopping":
+      return "stopping after this hand";
+    case "finished":
+      return `finished${reason ? ` · ${reason}` : ""}`;
+    default:
+      return phase;
+  }
+}
+
+function Stat({ label, value, warn = false, testId }: { label: string; value: string; warn?: boolean; testId?: string }) {
+  return (
+    <div className="stat">
+      <span className="stat__label">{label}</span>
+      <span className={`stat__value num${warn ? " warn" : ""}`} data-testid={testId}>
+        {value}
+      </span>
+    </div>
+  );
+}
+
+/* ── Start dialog: practice is free; live requires a quote and a typed confirmation ── */
+
+function StartDialog({ onClose, onStarted }: { onClose: () => void; onStarted: (text: string) => void }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const [mode, setMode] = useState<"practice" | "live">("practice");
+  const [hands, setHands] = useState(20);
+  const [liveHands, setLiveHands] = useState(10);
+  const [maxUsd, setMaxUsd] = useState(0.25);
+  const [quote, setQuote] = useState<Quote | null>(null);
+  const [typed, setTyped] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const d = ref.current;
+    if (d && !d.open) d.showModal();
+  }, []);
+  // Any change to the live settings invalidates the quote and the confirmation.
+  useEffect(() => {
+    setQuote(null);
+    setTyped("");
+  }, [liveHands, maxUsd, mode]);
+
+  const quoteValid = quote !== null && quote.hands === liveHands && quote.maxUsd === maxUsd && quote.expiresAt > Date.now();
+  const canStartLive = quoteValid && quote!.keyConfigured && typed === LIVE_CONFIRMATION_PHRASE && !busy;
+
+  const getQuote = async () => {
+    setError(null);
+    setBusy(true);
+    const r = await control(`/api/quote?hands=${liveHands}&maxUsd=${maxUsd}`);
+    setBusy(false);
+    if (r.ok) setQuote(r.body as unknown as Quote);
+    else setError(String(r.body.error ?? "Could not get an estimate"));
+  };
+
+  const start = async () => {
+    setError(null);
+    setBusy(true);
+    const body = mode === "practice" ? { mode, hands } : { mode, hands: liveHands, maxUsd, quoteId: quote?.quoteId, confirmation: typed };
+    const r = await control("/api/control/start", { method: "POST", body: JSON.stringify(body) });
+    setBusy(false);
+    if (r.ok) onStarted(mode === "practice" ? `Practice game started: ${hands} hands, no API calls.` : `Live session started: ${liveHands} hands, capped at $${maxUsd}.`);
+    else setError(String(r.body.error ?? "Could not start"));
+  };
+
+  return (
+    <dialog ref={ref} className="dialog" onClose={onClose} aria-labelledby="start-title" data-testid="start-dialog">
+      <form method="dialog" className="dialog__inner" onSubmit={(e) => e.preventDefault()}>
+        <h2 id="start-title" className="serif dialog__title">
+          Start an AI game
+        </h2>
+        <div className="mode-pick" role="radiogroup" aria-label="Mode">
+          <button type="button" role="radio" aria-checked={mode === "practice"} className={`mode${mode === "practice" ? " mode--on" : ""}`} onClick={() => setMode("practice")} data-testid="mode-practice">
+            <span className="mode__title">Practice</span>
+            <span className="mode__text">The real engine and table, with simulated decisions from a local stand-in for OpenRouter. No models are called. No cost.</span>
+          </button>
+          <button type="button" role="radio" aria-checked={mode === "live"} className={`mode mode--live${mode === "live" ? " mode--on" : ""}`} onClick={() => setMode("live")} data-testid="mode-live">
+            <span className="mode__title">Live · billable</span>
+            <span className="mode__text">Six real LLMs through OpenRouter, billed to your key. Requires an estimate and a typed confirmation.</span>
+          </button>
+        </div>
+
+        {mode === "practice" ? (
+          <div className="dialog__fields">
+            <label className="field">
+              <span>Hands</span>
+              <input type="number" min={1} max={100} value={hands} onChange={(e) => setHands(clampInt(e.target.value, 1, 100))} data-testid="practice-hands" />
+            </label>
+          </div>
+        ) : (
+          <div className="dialog__fields">
+            <div className="field-row">
+              <label className="field">
+                <span>Hands</span>
+                <input type="number" min={1} max={100} value={liveHands} onChange={(e) => setLiveHands(clampInt(e.target.value, 1, 100))} data-testid="live-hands" />
+              </label>
+              <label className="field">
+                <span>Session cap (USD)</span>
+                <input type="number" min={0.01} max={5} step={0.01} value={maxUsd} onChange={(e) => setMaxUsd(Math.min(5, Math.max(0.01, Number(e.target.value) || 0.01)))} data-testid="live-cap" />
+              </label>
+            </div>
+            <button type="button" className="btn" onClick={getQuote} disabled={busy} data-testid="get-quote">
+              Get cost estimate
+            </button>
+            {quote && quoteValid && (
+              <div className="quote" data-testid="quote">
+                <dl>
+                  <div>
+                    <dt>Typical</dt>
+                    <dd className="num">≈ {usd(quote.estimate.typicalUsd)}</dd>
+                  </div>
+                  <div>
+                    <dt>Worst case</dt>
+                    <dd className="num">≤ {usd(quote.estimate.worstCaseUsd)}</dd>
+                  </div>
+                  <div>
+                    <dt>Hard stop</dt>
+                    <dd className="num">${maxUsd} session cap</dd>
+                  </div>
+                  <div>
+                    <dt>Ledger</dt>
+                    <dd className="num">
+                      {usd(quote.ledger.spentUsd)} spent of ${quote.ledger.totalUsd}
+                    </dd>
+                  </div>
+                </dl>
+                <p className="quote__notice">{quote.notice}</p>
+                {!quote.keyConfigured && <p className="quote__warn">The arena server has no OpenRouter key configured, so a live session cannot start.</p>}
+                <label className="field">
+                  <span>
+                    Type <strong className="num">{LIVE_CONFIRMATION_PHRASE}</strong> to confirm billable inference
+                  </span>
+                  <input value={typed} onChange={(e) => setTyped(e.target.value)} autoComplete="off" spellCheck={false} data-testid="confirm-input" />
+                </label>
+              </div>
+            )}
+          </div>
+        )}
+
+        {error && (
+          <p className="dialog__error" role="alert">
+            {error}
+          </p>
+        )}
+        <div className="dialog__actions">
+          <button type="button" className="btn btn--ghost" onClick={() => ref.current?.close()}>
+            Cancel
+          </button>
+          {mode === "practice" ? (
+            <button type="button" className="btn btn--primary" onClick={start} disabled={busy} data-testid="start-practice">
+              Start practice game
+            </button>
+          ) : (
+            <button type="button" className="btn btn--danger" onClick={start} disabled={!canStartLive} data-testid="start-live">
+              Start live session
+            </button>
+          )}
+        </div>
+        <p className="dialog__fine">
+          Practice and live games play {chips(10_000)}-chip stacks at 50/100. Pause and stop take effect at the end of the hand in progress.
+        </p>
+      </form>
+    </dialog>
+  );
+}
+
+function clampInt(v: string, min: number, max: number): number {
+  const n = Math.round(Number(v));
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : min;
+}

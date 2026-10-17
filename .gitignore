@@ -25,3 +25,12 @@ tmp/
 *.swp
 .DS_Store
 .arena/
+
+# Next.js and browser tests
+.next/
+next-env.d.ts
+test-results/
+playwright-report/
+
+# Local editor/agent settings
+.claude/

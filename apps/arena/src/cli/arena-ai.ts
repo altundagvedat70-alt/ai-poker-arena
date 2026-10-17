@@ -36,6 +36,7 @@ import type { AgentView } from "@arena/protocol";
 import { connect, runMigrations } from "@arena/db";
 import { AgentManager, type DecisionMaker } from "../agents/AgentManager";
 import { HandRecorder } from "../recording/HandRecorder";
+import { CheckedClient, InformationCheck, LIMITS, estimates, sampleView } from "../runs/shared";
 import { RunStatusReporter, formatRunStatus, statusFileWriter, type RunStatusSnapshot } from "../runs/RunStatus";
 import { buildRoster } from "../agents/roster";
 import { TableActor } from "../table/TableActor";
@@ -45,11 +46,6 @@ import { DEFAULT_TABLE_CONFIG } from "../table/types";
 const ROOT = resolve(import.meta.dirname, "../../../..");
 const MODELS_FILE = resolve(ROOT, "config/models.json");
 const LEDGER = resolve(ROOT, ".arena/budget-ledger.json");
-
-/** Limits from the M2 brief. */
-const LIMITS = { budgetUsd: 5, maxPerDecisionUsd: 0.02, decisionTimeoutMs: 30_000, maxHands: 100 } as const;
-/** Worst case per decision: first try, one transient retry, one repair. */
-const MAX_ATTEMPTS = 3;
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -85,32 +81,8 @@ function apiKeyOrExit(): string {
   process.exit(2);
 }
 
-/** A representative decision prompt: a dealt hand from a local table, no network. */
-function sampleView(): AgentView {
-  const scheduler = new FakeScheduler();
-  const actor = new TableActor({ ...DEFAULT_TABLE_CONFIG, tableId: "estimate", name: "estimate" }, { scheduler });
-  registry.models.forEach((m, seat) => actor.setSeatPolicy(seat, { refill: { kind: "ai", agentId: `a${seat}`, modelId: m.id, label: m.label } }));
-  actor.start();
-  const view = projectForAgent(actor.projectionSource(), actor.openTurn!.seat);
-  actor.stop();
-  return view;
-}
-
-function estimates() {
-  const messages = buildMessages(sampleView());
-  // Late-street prompts carry more history; assume twice the preflop length.
-  const promptTokens = estimatePromptTokens(messages) * 2;
-  return registry.models.map((m) => {
-    const perRequest = maxRequestCostUsd(m, promptTokens);
-    // Typical: the prompt plus ~300 completion tokens (JSON + modest reasoning).
-    const typical = promptTokens * m.pricing.prompt + Math.min(300, m.maxTokens) * m.pricing.completion;
-    // The budget caps a whole decision (all attempts) at maxPerDecisionUsd.
-    return { model: m, promptTokens, perRequest, perDecisionWorst: Math.min(perRequest * MAX_ATTEMPTS, LIMITS.maxPerDecisionUsd), typical };
-  });
-}
-
 function printEstimates(): void {
-  const rows = estimates();
+  const rows = estimates(registry);
   console.log(`Prompt size assumed: ~${rows[0]!.promptTokens} tokens (conservative). Completion cap per request: maxTokens.`);
   console.log("");
   console.log(`model                              reserve/request   worst/decision (≤3 tries, cap $${LIMITS.maxPerDecisionUsd})   typical/decision`);
@@ -153,64 +125,6 @@ function summarize(telemetry: AgentTelemetry, budget: BudgetManager): void {
   console.log(
     `Budget: spent $${b.spentUsd.toFixed(6)} of $${b.totalUsd} (reported $${b.reportedUsd.toFixed(6)}, estimated-only $${b.unreportedUsd.toFixed(6)}, reserved in total $${b.reservedTotalUsd.toFixed(6)}, overrun $${b.overrunUsd.toFixed(6)}), remaining $${b.remainingUsd.toFixed(6)}, requests ${b.requests}, refused ${b.refused}`,
   );
-}
-
-/**
- * Information check: no payload a model receives may contain another seat's
- * hidden hole cards. Card tokens are matched exactly in the agent view (as
- * JSON strings) and in the outgoing prompt text (as whitespace-separated
- * tokens), against the hidden cards of every other seat at that moment.
- */
-class InformationCheck {
-  viewsChecked = 0;
-  promptsChecked = 0;
-  readonly leaks: string[] = [];
-
-  constructor(private readonly actor: TableActor) {}
-
-  private forbiddenFor(seat: number): Set<string> {
-    const forbidden = new Set<string>();
-    for (const s of this.actor.projectionSource().seats) {
-      if (s.seat !== seat && s.dealtIn && s.holeCards && !s.shownCards) for (const c of s.holeCards) forbidden.add(c);
-    }
-    return forbidden;
-  }
-
-  view(seat: number, view: AgentView): void {
-    this.viewsChecked++;
-    const json = JSON.stringify(view);
-    for (const card of this.forbiddenFor(seat)) if (json.includes(`"${card}"`)) this.leaks.push(`view for seat ${seat} contains ${card}`);
-  }
-
-  /** Called with every request sent to OpenRouter; the acting seat is the actor's open turn. */
-  prompt(messages: { role: string; content: string }[]): void {
-    const seat = this.actor.openTurn?.seat;
-    if (seat === undefined) {
-      this.leaks.push("a request was sent with no open turn");
-      return;
-    }
-    this.promptsChecked++;
-    const forbidden = this.forbiddenFor(seat);
-    for (const m of messages) {
-      if (m.role !== "user" && m.role !== "system") continue;
-      for (const token of m.content.split(/[\s,;:()]+/)) if (forbidden.has(token)) this.leaks.push(`prompt for seat ${seat} contains ${token}`);
-    }
-  }
-}
-
-/** The real client, with every outgoing prompt passed through the information check first. */
-class CheckedClient extends OpenRouterClient {
-  constructor(
-    options: ConstructorParameters<typeof OpenRouterClient>[0],
-    private readonly check: InformationCheck,
-  ) {
-    super(options);
-  }
-
-  override chat(...args: Parameters<OpenRouterClient["chat"]>): ReturnType<OpenRouterClient["chat"]> {
-    this.check.prompt(args[0].messages);
-    return super.chat(...args);
-  }
 }
 
 async function runTable(opts: { live: boolean; hands: number; sessionCapUsd: number | null }): Promise<void> {

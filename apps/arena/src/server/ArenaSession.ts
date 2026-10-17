@@ -1,0 +1,339 @@
+import { resolve } from "node:path";
+import { AgentTelemetry, BudgetManager, type AgentDecision, type ModelConfig, type ModelRegistry } from "@arena/ai";
+import { startMockOpenRouter, type MockOpenRouter } from "@arena/mock-openrouter";
+import { projectForAgent, projectForSpectator, visibleTo } from "@arena/projector";
+import type { DecisionSummary, EventEnvelope, HandResult, RosterEntry, RunInfo, RunMode, RunPhase, SpectatorView } from "@arena/protocol";
+import { AgentManager } from "../agents/AgentManager";
+import { buildRoster } from "../agents/roster";
+import { RunStatusReporter, statusFileWriter, type RunStatusSnapshot } from "../runs/RunStatus";
+import { CheckedClient, InformationCheck, LIMITS } from "../runs/shared";
+import { TableActor } from "../table/TableActor";
+import { RealScheduler } from "../table/scheduler";
+import { DEFAULT_TABLE_CONFIG } from "../table/types";
+
+/*
+ * One AI table run behind the arena server: the M1 TableActor, the M2
+ * agents and budget, and the run status reporter, wired exactly as the CLI
+ * runner wires them. The session only adds operator controls (pause, resume
+ * and stop, all at hand boundaries) and hands spectator-safe output to its
+ * listener: public events with the spectator projection, decision timing
+ * and cost, run status and completed-hand results.
+ *
+ * Practice mode plays the same engine and pipeline against a local mock of
+ * OpenRouter (random legal actions, no cost). Live mode calls OpenRouter.
+ */
+
+export interface SessionListener {
+  /** A public event; `view` is the table after its transition, on the transition's last event only. */
+  event(env: EventEnvelope, view: SpectatorView | null): void;
+  decision(summary: DecisionSummary): void;
+  status(snapshot: RunStatusSnapshot): void;
+  run(info: RunInfo): void;
+  handResult(result: HandResult): void;
+}
+
+export interface SessionOptions {
+  runId: string;
+  mode: RunMode;
+  hands: number;
+  sessionCapUsd: number;
+  registry: ModelRegistry;
+  /** Live: the persistent budget ledger. Practice uses an in-memory budget. */
+  ledgerPath: string;
+  /** Live only. */
+  apiKey?: string;
+  /** Where the run status file is written (`<runId>.status.json`); omit to skip. */
+  statusDir?: string;
+  /** Spectator pacing: hold fast decisions this long, and pause between hands. */
+  minThinkDisplayMs: number;
+  interHandMs: number;
+  /** Practice only: mock decision latency, for a watchable table. */
+  practiceLatencyMs?: number;
+}
+
+export function rosterEntry(model: ModelConfig, seat: number): RosterEntry {
+  const r = model.reasoning;
+  const reasoning = !r.supported ? "none" : r.maxTokens !== undefined ? `budget ${r.maxTokens} tokens` : r.effort ? `effort ${r.effort}` : "provider default";
+  return {
+    seat,
+    modelId: model.id,
+    label: model.label,
+    family: model.family,
+    reasoning,
+    pricePerMTok: { input: Math.round(model.pricing.prompt * 1e6 * 1e4) / 1e4, output: Math.round(model.pricing.completion * 1e6 * 1e4) / 1e4 },
+  };
+}
+
+export class ArenaSession {
+  readonly actor: TableActor;
+  readonly info: InformationCheck;
+  private readonly telemetry = new AgentTelemetry();
+  private readonly budget: BudgetManager;
+  private readonly manager: AgentManager;
+  private readonly status: RunStatusReporter;
+  private phase: RunPhase = "running";
+  private finishReason: string | null = null;
+  private readonly startedAt = new Date().toISOString();
+  private readonly roster: RosterEntry[];
+  private ended = 0;
+  private stopRequested = false;
+  private budgetExhausted = false;
+  private providerRefused = false;
+  private integrityViolation = false;
+  private handNo = 0;
+  private hand: { handNo: number; handId: string; board: string[]; shown: HandResult["shown"] } | null = null;
+  private finishing: Promise<void> | null = null;
+  /** Public events of the transition in progress, published together once it completes. */
+  private pending: { env: EventEnvelope; result: HandResult | null }[] = [];
+  private resolveDone!: () => void;
+  /** Resolves once the run has finished and everything has stopped. */
+  readonly done = new Promise<void>((r) => (this.resolveDone = r));
+
+  private constructor(
+    private readonly o: SessionOptions,
+    private readonly listener: SessionListener,
+    private readonly mock: MockOpenRouter | null,
+  ) {
+    this.roster = o.registry.models.map((m, seat) => rosterEntry(m, seat));
+    this.budget =
+      o.mode === "live"
+        ? new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: LIMITS.maxPerDecisionUsd, ledgerPath: o.ledgerPath, sessionCapUsd: o.sessionCapUsd })
+        : new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: LIMITS.maxPerDecisionUsd, sessionCapUsd: o.sessionCapUsd });
+    const scheduler = new RealScheduler();
+    this.actor = new TableActor(
+      { ...DEFAULT_TABLE_CONFIG, tableId: o.runId, name: "Deep Field I", agentTimeoutMs: LIMITS.decisionTimeoutMs, interHandMs: o.interHandMs },
+      { scheduler },
+    );
+    this.info = new InformationCheck(this.actor);
+    const client = new CheckedClient(
+      mock ? { apiKey: "practice-mock-key", baseUrl: mock.url, appTitle: "AI Poker Arena" } : { apiKey: o.apiKey!, appTitle: "AI Poker Arena" },
+      this.info,
+    );
+    const agents = buildRoster({ registry: o.registry, client, budget: this.budget, telemetry: this.telemetry, timeoutMs: LIMITS.decisionTimeoutMs, dataCollection: "deny" });
+    const modelAt = (seat: number) => agents.occupants[seat]?.modelId ?? `seat ${seat}`;
+
+    this.status = new RunStatusReporter({
+      runId: o.runId,
+      mode: o.mode === "live" ? "live" : "mock",
+      handsRequested: o.hands,
+      sessionCapUsd: o.sessionCapUsd,
+      actor: this.actor,
+      telemetry: this.telemetry,
+      budget: this.budget,
+      modelAt,
+      information: () => ({ viewsChecked: this.info.viewsChecked, promptsChecked: this.info.promptsChecked, leaks: this.info.leaks.length }),
+      write: (() => {
+        const file = o.statusDir ? statusFileWriter(resolve(o.statusDir, `${o.runId}.status.json`)) : null;
+        return (snapshot: RunStatusSnapshot) => {
+          file?.(snapshot);
+          listener.status(snapshot);
+        };
+      })(),
+    });
+
+    this.actor.subscribe({
+      event: (env) => this.onEvent(env),
+      turn: (notice) => {
+        if (notice.occupant.kind === "ai") this.info.view(notice.seat, projectForAgent(this.actor.projectionSource(), notice.seat));
+      },
+      handEnded: () => {
+        this.ended++;
+        // Listeners must not call commands inside the transition: defer.
+        if (this.ended >= o.hands) queueMicrotask(() => this.actor.pause("hand limit reached"));
+      },
+      integrityViolation: () => {
+        this.integrityViolation = true;
+      },
+    });
+    this.manager = new AgentManager({
+      actor: this.actor,
+      scheduler,
+      agentFor: agents.agentFor,
+      minThinkDisplayMs: o.minThinkDisplayMs,
+      onDecision: (decision) => this.onDecision(decision),
+    });
+    this.manager.start();
+    agents.occupants.forEach((occupant, seat) => this.actor.setSeatPolicy(seat, { refill: occupant }));
+  }
+
+  static async create(o: SessionOptions, listener: SessionListener): Promise<ArenaSession> {
+    if (!(o.hands >= 1 && o.hands <= LIMITS.maxHands)) throw new Error(`hands must be between 1 and ${LIMITS.maxHands}`);
+    if (o.mode === "live" && !o.apiKey) throw new Error("A live session needs the OpenRouter key");
+    const mock =
+      o.mode === "practice"
+        ? await startMockOpenRouter({
+            apiKey: "practice-mock-key",
+            costPerRequest: 0,
+            behavior: () => (o.practiceLatencyMs ? { kind: "slow", delayMs: o.practiceLatencyMs, then: { kind: "legal" } } : { kind: "legal" }),
+          })
+        : null;
+    return new ArenaSession(o, listener, mock);
+  }
+
+  get runInfo(): RunInfo {
+    return {
+      runId: this.o.runId,
+      mode: this.o.mode,
+      phase: this.phase,
+      finishReason: this.finishReason,
+      handsRequested: this.o.hands,
+      sessionCapUsd: this.o.sessionCapUsd,
+      startedAt: this.startedAt,
+      roster: this.roster,
+    };
+  }
+
+  get finished(): boolean {
+    return this.phase === "finished";
+  }
+
+  spectatorView(): SpectatorView {
+    return projectForSpectator(this.actor.projectionSource(), { userId: null });
+  }
+
+  statusSnapshot(): RunStatusSnapshot {
+    return this.status.snapshot();
+  }
+
+  start(): void {
+    this.listener.run(this.runInfo);
+    this.actor.start();
+  }
+
+  /** Pause at the end of the current hand (immediately if between hands). */
+  pauseAfterHand(): { ok: boolean; reason?: string } {
+    if (this.phase !== "running") return { ok: false, reason: `cannot pause while ${this.phase}` };
+    this.setPhase("pausing");
+    this.actor.pause("operator pause");
+    return { ok: true };
+  }
+
+  resume(): { ok: boolean; reason?: string } {
+    if (this.phase !== "paused") return { ok: false, reason: `cannot resume while ${this.phase}` };
+    this.setPhase("running");
+    this.actor.resume();
+    return { ok: true };
+  }
+
+  /** Finish the run at the end of the current hand (immediately if paused or between hands). */
+  stopAfterHand(): { ok: boolean; reason?: string } {
+    if (this.phase === "finished" || this.phase === "stopping") return { ok: false, reason: `already ${this.phase}` };
+    this.stopRequested = true;
+    if (this.phase === "paused") {
+      void this.finish("stopped by operator");
+    } else {
+      this.setPhase("stopping");
+      this.actor.pause("operator stop");
+    }
+    return { ok: true };
+  }
+
+  private setPhase(phase: RunPhase): void {
+    if (this.phase === phase) return;
+    this.phase = phase;
+    this.flushEvents();
+    this.listener.run(this.runInfo);
+  }
+
+  /**
+   * Publish the buffered events of a completed transition. Commands run
+   * synchronously, so by the time this microtask (or a decision) runs, the
+   * transition is complete and the spectator view describes its end state.
+   */
+  private flushEvents(): void {
+    const batch = this.pending;
+    if (batch.length === 0) return;
+    this.pending = [];
+    const view = this.spectatorView();
+    batch.forEach(({ env, result }, i) => {
+      this.listener.event(env, i === batch.length - 1 ? view : null);
+      if (result) this.listener.handResult(result);
+    });
+  }
+
+  private onEvent(env: EventEnvelope): void {
+    const e = env.event;
+    if (visibleTo(env, null)) this.collect(env);
+    if (e.type === "TableStatusChanged" && e.status === "paused") {
+      // A pause takes effect at a hand boundary. Decide here whether the run ends.
+      const reason = this.endReason();
+      if (reason) queueMicrotask(() => void this.finish(reason));
+      else if (this.phase === "pausing") this.setPhase("paused");
+    }
+  }
+
+  /** Buffer a public event (seat-private events never reach here) and track the hand's public facts. */
+  private collect(env: EventEnvelope): void {
+    const e = env.event;
+    if (this.pending.length === 0) queueMicrotask(() => this.flushEvents());
+    let result: HandResult | null = null;
+    if (e.type === "HandStarted") {
+      this.handNo = e.handNo;
+      this.hand = { handNo: e.handNo, handId: e.handId, board: [], shown: [] };
+    } else if (e.type === "StreetDealt" && this.hand) {
+      this.hand.board = [...e.board];
+    } else if (e.type === "Showdown" && this.hand) {
+      this.hand.shown = e.hands.map((h) => ({ seat: h.seat, cards: [h.cards[0], h.cards[1]] as [string, string] }));
+    }
+    if (e.type === "HandEnded" && this.hand) {
+      // One entry per winning seat: pot fragments are summed for display (amounts unchanged).
+      const winners = new Map<number, { seat: number; amount: number; handRank: string | null; bestHand: string[] | null }>();
+      for (const w of e.winners) {
+        const prev = winners.get(w.seat);
+        // Only a hand shown down has public best cards.
+        const bestHand = this.hand.shown.length > 0 ? (prev?.bestHand ?? w.bestHand) : null;
+        winners.set(w.seat, { seat: w.seat, amount: (prev?.amount ?? 0) + w.amount, handRank: prev?.handRank ?? w.handRank, bestHand });
+      }
+      result = { handNo: this.hand.handNo, handId: this.hand.handId, board: this.hand.board, winners: [...winners.values()], shown: this.hand.shown, net: e.net };
+      this.hand = null;
+    }
+    this.pending.push({ env, result });
+  }
+
+  private endReason(): string | null {
+    if (this.integrityViolation) return "chip integrity violation";
+    if (this.providerRefused) return "OpenRouter refused the request (key, credits or permissions)";
+    if (this.budgetExhausted) return "session budget exhausted";
+    if (this.stopRequested) return "stopped by operator";
+    if (this.ended >= this.o.hands) return "hand limit reached";
+    return null;
+  }
+
+  private onDecision(decision: AgentDecision): void {
+    // The decision's action has been applied: its events go out first.
+    this.flushEvents();
+    const r = decision.record;
+    if (decision.source === "fallback_budget") this.budgetExhausted = true;
+    if (decision.fatal) this.providerRefused = true;
+    this.listener.decision({
+      seat: r.seat,
+      modelId: r.modelId,
+      handNo: this.handNo,
+      street: r.street,
+      source: decision.source,
+      latencyMs: r.latencyMs,
+      attempts: r.attempts,
+      promptTokens: r.promptTokens,
+      completionTokens: r.completionTokens,
+      costUsd: r.reportedCostUsd ?? r.estimatedCostUsd,
+      costKind: r.reportedCostUsd !== null ? "reported" : r.estimatedCostUsd !== null ? "estimated" : null,
+      errorClass: r.errorClass,
+    });
+  }
+
+  private finish(reason: string): Promise<void> {
+    this.finishing ??= (async () => {
+      this.flushEvents();
+      this.finishReason = reason;
+      this.manager.stop();
+      this.actor.stop();
+      await this.manager.idle();
+      await this.mock?.close();
+      const completed = reason === "hand limit reached";
+      this.status.finish(completed ? "completed" : "stopped", reason);
+      this.setPhase("finished");
+      this.resolveDone();
+    })();
+    return this.finishing;
+  }
+}
