@@ -165,4 +165,4 @@ Two more engine behaviours are avoided rather than fixed:
 | Raise when every opponent is all-in or folded | Not offered | Not offered (aligned) |
 | Fold when checking is free | Not offered | Not allowed (aligned) |
 
-**Upstream.** G1–G4 have not been reported to `aaurelions/pokertools` yet. Filing them is an owner decision, since it publishes content.
+**Upstream.** By owner decision (2026-10-17), G1–G5 are not being reported to `aaurelions/pokertools` for now. The workarounds stay in the adapter.

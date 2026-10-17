@@ -4,7 +4,7 @@ Review date: 2026-10-17.
 
 **Baseline commit:** `4efca80cc8fc4b7e03e1afa73ae416305b045328`. Local only; nothing has been pushed.
 
-**Verdict:** M1 is correct and ready for M2, subject to the four owner decisions in [§8](#8-decisions-needed-from-the-owner). No poker rule or agreed behaviour was changed without your instruction. One change needs your attention: Leave Table now auto check/folds, as your brief specified, which replaces the earlier default; see §3.
+**Verdict:** M1 is correct and ready for M2. The owner decided D1–D4 on 2026-10-17: all four keep the current behaviour (see [§8](#8-decisions-needed-from-the-owner)). No poker rule or agreed behaviour was changed without the owner's instruction. Leave Table's auto check/fold default was the owner's own instruction; see §3.
 
 ## 1. Test results
 
@@ -180,8 +180,8 @@ These are deliberate properties of the agreed variant, not changes. Whether to a
 
 | # | Risk | Severity | Mitigation / next step |
 |---|---|---|---|
-| R-1 | **Blind dodging.** A human can sit out (by disconnecting) before their blinds and return without posting; new players get a free button (R3 consequence). Matters only for human tables. | Medium (fairness) | Decision D2: wait-for-BB or missed-blind posting for returning players. |
-| R-2 | **Engine bus factor** (single maintainer) and five known defects | Medium | Pinned exact version; every workaround has regression tests; the full gate runs in CI. Report G1–G5 upstream (decision D4). |
+| R-1 | **Blind dodging.** A human can sit out (by disconnecting) before their blinds and return without posting; new players get a free button (R3 consequence). Matters only for human tables. | Medium (fairness) | **Accepted** (D2, 2026-10-17). Revisit if it is abused once humans play (M4). |
+| R-2 | **Engine bus factor** (single maintainer) and five known defects | Medium | Pinned exact version; every workaround has regression tests; the full gate runs in CI. Not reported upstream for now (D4). |
 | R-3 | **Short big blind rule** differs from PokerKit (callers pay the full BB) | Low | Documented choice; the settlement is still verified exactly. |
 | R-4 | **The database holds hole cards and seeds** for completed hands (needed for replay and audit) | Medium (M3+) | Replay APIs must use `projectCompletedHand`. Restrict DB roles before the web app reads them. |
 | R-5 | **Engine faults freeze a table** until a restart | Low | Not seen in 333k verified hands. M2 should alert the operator on `engineFault`. |
@@ -191,14 +191,14 @@ These are deliberate properties of the agreed variant, not changes. Whether to a
 
 ## 8. Decisions needed from the owner
 
-None of these were changed. Each would alter rules or agreed behaviour.
+**Decided by the owner on 2026-10-17: keep the current behaviour for all four.** No code changed as a result.
 
-| # | Decision | Options |
+| # | Decision | Outcome |
 |---|---|---|
-| D1 | Blind variant | Keep the "moving big blind" variant (R1–R5, current), or switch to a TDA dead-button variant (dead SB or button when a seat empties; requires missed-blind handling) |
-| D2 | Returning or new human players | Keep the casual rule (dealt in at once, no post, current), or "wait for big blind", or "post a big blind to enter" |
-| D3 | "Leave after this hand" | Keep it as an opt-in next to Leave Table (current), or remove it so there is a single Leave Table behaviour |
-| D4 | Upstream reports | Report G1–G5 to `aaurelions/pokertools` (public), or keep the workarounds private |
+| D1 | Blind variant | **Keep the "moving big blind" variant** (R1–R5). Its documented consequences stand: the previous SB can post again when the last BB leaves; the button can stay put when the last SB leaves; a newcomer between the button and the SB gets the button first. |
+| D2 | Returning or new human players | **Keep the casual rule:** dealt in at the next hand with no post, no wait-for-BB, no missed-blind penalty. Risk R-1 (blind dodging on human tables) is accepted. Revisit if humans abuse it. |
+| D3 | "Leave after this hand" | **Keep it as an opt-in** next to Leave Table, which stays the default (auto check/fold, cash-out after settlement). |
+| D4 | Upstream reports | **Don't file G1–G5 upstream yet.** The workarounds stay in the adapter, and nothing is published. |
 
 ## 9. M2 readiness
 

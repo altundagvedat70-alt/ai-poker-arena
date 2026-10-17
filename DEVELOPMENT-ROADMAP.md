@@ -102,6 +102,8 @@ The acceptance results are in [README.md](README.md#m1-status). Two deviations f
 - The engine needed four adapter-level workarounds, G1–G4 ([POKER-ENGINE-EVALUATION.md §6](POKER-ENGINE-EVALUATION.md#6-m1-gate-results-2026-10-17)).
 - `dependency-cruiser` was replaced by an import-scanning boundary test.
 
+Owner decisions after the final review (2026-10-17): keep the moving-big-blind variant, casual entry for new and returning players, "Leave after this hand" as an opt-in, and no upstream reports for now. See [M1-FINAL-REVIEW.md §8](M1-FINAL-REVIEW.md#8-decisions-needed-from-the-owner).
+
 Carried into M2:
 
 - the `ActionResolver` maps a model's "fold" to "check" when checking is free, because the adapter no longer offers that fold;
