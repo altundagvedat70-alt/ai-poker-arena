@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { ModelRegistry } from "@arena/ai";
+import { connect, runMigrations } from "@arena/db";
+import { recoverAfterRestart } from "../recording/recovery";
 import { ArenaServer } from "./ArenaServer";
 
 /*
@@ -20,6 +22,26 @@ try {
 }
 
 const port = Number(process.env.ARENA_PORT ?? 4100);
+
+// Persistence: DATABASE_URL (from .env) enables recording, crash recovery and saved-hand history.
+let db: ReturnType<typeof connect> | null = null;
+let recovery: { voidedHands: number; closedSessions: number } | null = null;
+if (process.env.DATABASE_URL && process.env.ARENA_PERSISTENCE !== "off") {
+  try {
+    db = connect(process.env.DATABASE_URL);
+    await runMigrations(db.db);
+    const report = await recoverAfterRestart(db.db);
+    recovery = { voidedHands: report.voidedHands.length, closedSessions: report.closedSessions.length };
+    console.log(`persistence: on; recovery voided ${recovery.voidedHands} interrupted hand(s), closed ${recovery.closedSessions} open seat session(s)`);
+  } catch (error) {
+    // Never print the URL or driver text (it can carry credentials).
+    console.error(`persistence: unavailable (${(error as { code?: string }).code ?? (error as Error).name}); continuing without it`);
+    await db?.close().catch(() => undefined);
+    db = null;
+  }
+} else {
+  console.log("persistence: off (no DATABASE_URL)");
+}
 const origins = (process.env.ARENA_WEB_ORIGINS ?? "http://127.0.0.1:3000,http://localhost:3000").split(",").map((o) => o.trim());
 const registry = ModelRegistry.fromJson(JSON.parse(readFileSync(resolve(ROOT, "config/models.json"), "utf8")));
 const server = new ArenaServer({
@@ -30,6 +52,7 @@ const server = new ArenaServer({
   apiKey: () => (process.env.ARENA_DISABLE_LIVE === "1" ? undefined : process.env.OPENROUTER_API_KEY?.trim() || undefined),
   operatorToken: process.env.ARENA_OPERATOR_TOKEN || undefined,
   allowedOrigins: origins,
+  ...(db ? { db: db.db, recovery } : {}),
   // Spectator pacing (defaults suit watching; tests speed it up).
   pacing: {
     minThinkDisplayMs: Number(process.env.ARENA_PACE_THINK_MS ?? 900),
@@ -44,6 +67,9 @@ console.log(
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
-    void server.close().then(() => process.exit(0));
+    void server
+      .close()
+      .then(() => db?.close())
+      .then(() => process.exit(0));
   });
 }

@@ -2,6 +2,7 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { WebSocketServer, type WebSocket } from "ws";
 import { BudgetManager, type ModelRegistry } from "@arena/ai";
+import type { ArenaDb } from "@arena/db";
 import {
   ClientMessageSchema,
   LIVE_CONFIRMATION_PHRASE,
@@ -14,6 +15,7 @@ import {
 } from "@arena/protocol";
 import { LIMITS, runEstimate } from "../runs/shared";
 import { ArenaSession } from "./ArenaSession";
+import { handDetail, listHands } from "./history";
 import { SpectatorHub } from "./SpectatorHub";
 
 /*
@@ -22,6 +24,8 @@ import { SpectatorHub } from "./SpectatorHub";
  *   WS   /live                       spectator channel (read-only, public information only)
  *   GET  /api/health                 liveness
  *   GET  /api/state                  current run, spectator view and status (public)
+ *   GET  /api/hands[?limit&before]   saved completed hands (public; needs persistence)
+ *   GET  /api/hands/:id              one saved hand: public events, decision timing and cost
  *   GET  /api/quote?hands=&maxUsd=   operator: live cost estimate and a single-use quote id
  *   POST /api/control/start          operator: start a practice or live run
  *   POST /api/control/pause|resume|stop  operator: at the next hand boundary
@@ -46,6 +50,10 @@ export interface ArenaServerOptions {
   /** Browser origins allowed to open the spectator socket. */
   allowedOrigins: string[];
   pacing?: { minThinkDisplayMs: number; interHandMs: number; practiceLatencyMs: number };
+  /** Persistence (optional): every run is recorded, and saved hands are served. */
+  db?: ArenaDb;
+  /** What crash recovery did at startup, for /api/health. */
+  recovery?: { voidedHands: number; closedSessions: number } | null;
 }
 
 const QUOTE_TTL_MS = 5 * 60_000;
@@ -166,7 +174,29 @@ export class ArenaServer {
   private async route(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? "/", "http://arena");
     const path = url.pathname;
-    if (req.method === "GET" && path === "/api/health") return this.json(res, 200, { ok: true, epoch: this.hub.epoch, connections: this.hub.connections });
+    if (req.method === "GET" && path === "/api/health")
+      return this.json(res, 200, {
+        ok: true,
+        epoch: this.hub.epoch,
+        connections: this.hub.connections,
+        persistence: this.o.db ? { enabled: true, recovery: this.o.recovery ?? null, run: this.session?.persistence ?? null } : { enabled: false },
+      });
+    // Saved hands (public): completed hands only, public events only.
+    if (req.method === "GET" && path === "/api/hands") {
+      if (!this.o.db) return this.json(res, 503, { error: "persistence is not configured" });
+      const limit = Number(url.searchParams.get("limit") ?? 20);
+      const before = url.searchParams.get("before");
+      const beforeDate = before ? new Date(before) : undefined;
+      if (!Number.isFinite(limit) || (beforeDate && Number.isNaN(beforeDate.getTime()))) return this.json(res, 400, { error: "bad query" });
+      return this.json(res, 200, { hands: await listHands(this.o.db, { limit, ...(beforeDate ? { before: beforeDate } : {}) }) });
+    }
+    if (req.method === "GET" && path.startsWith("/api/hands/")) {
+      if (!this.o.db) return this.json(res, 503, { error: "persistence is not configured" });
+      const id = decodeURIComponent(path.slice("/api/hands/".length));
+      if (!/^[\w:.-]{1,120}$/.test(id)) return this.json(res, 400, { error: "bad hand id" });
+      const detail = await handDetail(this.o.db, id);
+      return detail ? this.json(res, 200, detail) : this.json(res, 404, { error: "no completed hand with that id" });
+    }
     if (req.method === "GET" && path === "/api/state") {
       const s = this.session;
       // Same allow-list as the socket: parse, then send the parsed value.
@@ -261,6 +291,7 @@ export class ArenaServer {
         minThinkDisplayMs: pacing.minThinkDisplayMs,
         interHandMs: pacing.interHandMs,
         practiceLatencyMs: pacing.practiceLatencyMs,
+        ...(this.o.db ? { db: this.o.db } : {}),
       },
       {
         event: (env, view) => this.hub.publish({ type: "event", runId, event: env.event as never, view }),

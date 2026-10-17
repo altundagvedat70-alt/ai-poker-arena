@@ -16,19 +16,19 @@ export interface Point {
 export const SEAT_ANCHORS: Record<Layout, Point[]> = {
   wide: [
     { x: 34, y: 89 },
-    { x: 8, y: 50 },
+    { x: 10.5, y: 50 },
     { x: 34, y: 11 },
     { x: 66, y: 11 },
-    { x: 92, y: 50 },
+    { x: 89.5, y: 50 },
     { x: 66, y: 89 },
   ],
   tall: [
     { x: 50, y: 87 },
-    { x: 17, y: 70 },
-    { x: 17, y: 30 },
+    { x: 17, y: 72 },
+    { x: 17, y: 28 },
     { x: 50, y: 13 },
-    { x: 83, y: 30 },
-    { x: 83, y: 70 },
+    { x: 83, y: 28 },
+    { x: 83, y: 72 },
   ],
 };
 
@@ -55,7 +55,7 @@ export function buttonAnchor(layout: Layout, seat: number): Point {
     const near = lerp(seatPoint, CENTER, 0.3);
     return { x: near.x + 16, y: near.y };
   }
-  return { x: seatPoint.x + (seatPoint.x < 50 ? 17 : -17), y: seatPoint.y + (seatPoint.y > 50 ? 4 : -4) };
+  return { x: seatPoint.x + (seatPoint.x < 50 ? 24 : -24), y: seatPoint.y + (seatPoint.y > 50 ? 5 : -5) };
 }
 
 export function toPx(p: Point, size: { width: number; height: number }): Point {

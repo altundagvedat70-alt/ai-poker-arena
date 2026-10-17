@@ -13,7 +13,9 @@ const { aiDecisions, arenaTables, handEvents, handParticipants, hands, seatSessi
  * game loop never waits on Postgres. `flush()` waits for the queue to drain.
  *
  * Seeds are written only when a hand completes, so a database reader can
- * never learn the deck of a hand still in progress.
+ * never learn the deck of a hand still in progress. Inserts are idempotent
+ * (primary keys plus ON CONFLICT DO NOTHING): a repeated write never
+ * duplicates a hand, event, seat session or decision.
  */
 export class HandRecorder implements TableListener {
   private queue: Promise<void> = Promise.resolve();
@@ -67,7 +69,7 @@ export class HandRecorder implements TableListener {
         displayLabel: r.occupant.kind === "ai" ? r.occupant.label : r.occupant.displayName,
         startedAt: new Date(r.startedAt),
         buyInTotal: r.buyInTotal,
-      });
+      }).onConflictDoNothing();
     }, true, "seat_sessions.open");
   }
 
@@ -107,7 +109,7 @@ export class HandRecorder implements TableListener {
           bigBlind: r.bigBlind,
           seedCommitment: r.seedCommitment,
           engineId: r.engineId,
-        });
+        }).onConflictDoNothing();
         await tx.insert(handParticipants).values(
           r.participants.map((p) => ({
             handId: r.handId,
@@ -116,7 +118,7 @@ export class HandRecorder implements TableListener {
             startStack: p.startStack,
             holeCards: p.holeCards,
           })),
-        );
+        ).onConflictDoNothing();
       });
     }, true, "hands.start");
   }
@@ -146,7 +148,7 @@ export class HandRecorder implements TableListener {
         payload: env.event,
         at: new Date(env.at),
       })),
-    );
+    ).onConflictDoNothing(); // (hand, seq) is the key: a repeated write cannot duplicate an event
   }
 
   /**
@@ -187,7 +189,7 @@ export class HandRecorder implements TableListener {
         servedModel: r.servedModel,
         provider: r.provider,
         rated: r.rated,
-      });
+      }).onConflictDoNothing(); // one row per turn and agent
     }, true, "ai_decisions");
   }
 

@@ -230,9 +230,59 @@ test("a practice game streams to the page: hands in order, no hidden cards, anim
   // The Hands tab lists the completed hands.
   await page.getByRole("tab", { name: /Hands/ }).click();
   await expect(page.getByTestId("hands").locator("li")).toHaveCount(6);
+  // Saved history from the database: completed hands, public data only.
+  const historyBodies: string[] = [];
+  page.on("response", async (r) => {
+    if (r.url().includes("/api/history")) historyBodies.push(await r.text().catch(() => ""));
+  });
+  await page.getByRole("tab", { name: /Models/ }).click();
+  await page.getByRole("tab", { name: /Hands/ }).click();
+  const health = (await (await page.request.get(`${ARENA_URL}/api/health`)).json()) as { persistence: { enabled: boolean } };
+  if (health.persistence.enabled) {
+    await expect(page.getByTestId("history-item").first()).toBeVisible();
+    expect(await page.getByTestId("history-item").count()).toBeGreaterThanOrEqual(6);
+    await page.getByTestId("history-item").first().click();
+    await expect(page.getByTestId("history-detail")).toContainText(/ms|s/);
+    await page.screenshot({ path: join(SHOTS, "m35-desktop-history.png") });
+    const all = historyBodies.join("\n");
+    expect(all.length).toBeGreaterThan(100);
+    for (const word of ["holeCards", "hole_cards", "HoleCardsDealt", "rawContent", "promptHash", "rationale"]) expect(all).not.toContain(word);
+    expect(all).toContain('"chipsConserved":true');
+    expect(all).not.toContain('"chipsConserved":false');
+  }
+
   await page.getByRole("tab", { name: /Models/ }).click();
   await expect(page.getByTestId("profiles").locator("li")).toHaveCount(6);
+  await expect(page.getByTestId("profiles")).toContainText("VPIP");
   await page.screenshot({ path: join(SHOTS, "m3-desktop-models.png") });
+});
+
+test("polish: action badges follow the animation, the motion toggle stops flights, icons and skip link exist", async ({ page }) => {
+  await recordCues(page);
+  await page.goto("/");
+  await expect(page.getByTestId("connection")).toHaveText("Connected");
+  // Icons and accessibility basics.
+  expect(await page.locator('link[rel="icon"]').count()).toBeGreaterThan(0);
+  expect(await page.locator('link[rel="apple-touch-icon"]').count()).toBe(1);
+  expect((await page.request.get(await page.locator('link[rel="apple-touch-icon"]').getAttribute("href") ?? "/apple-icon.png")).status()).toBe(200);
+  await page.keyboard.press("Tab");
+  await expect(page.locator(".skip-link")).toBeFocused();
+
+  await startPractice(page, 30);
+  await expect(page.locator("[data-testid^=action-]").first()).toBeVisible({ timeout: 30_000 });
+  await page.screenshot({ path: join(SHOTS, "m35-desktop-actions.png") });
+
+  // Motion off: no flights are played, the table still updates.
+  await page.getByTestId("motion").click();
+  await expect(page.locator("html")).toHaveAttribute("data-motion", "reduced");
+  const before = await page.evaluate(() => (window as unknown as { __cues: string[] }).__cues.length);
+  const hand = await page.getByTestId("stat-hand").textContent();
+  await expect(page.getByTestId("stat-hand")).not.toHaveText(hand ?? "", { timeout: 30_000 });
+  expect(await page.evaluate(() => (window as unknown as { __cues: string[] }).__cues.length)).toBe(before);
+  await page.getByTestId("motion").click();
+  await expect(page.locator("html")).toHaveAttribute("data-motion", "full");
+  await page.getByTestId("stop").click();
+  await expect(page.getByTestId("phase")).toHaveText(/finished/, { timeout: 60_000 });
 });
 
 test("pause after hand, resume, and stop after hand, with the table matching the server while paused", async ({ page }) => {
@@ -284,6 +334,35 @@ test("after a dropped connection the page reconnects, resumes without gaps or du
   expect(started.at(-1)).toBe(8);
   await expectDomMatchesServer(page);
 });
+
+for (const phone of [
+  { name: "iphone-se", width: 375, height: 667 },
+  { name: "iphone-pro-max", width: 430, height: 932 },
+]) {
+  test(`mobile layout at ${phone.width}×${phone.height}: no horizontal scroll, six seats on screen without overlap`, async ({ browser }) => {
+    const context = await browser.newContext({ viewport: { width: phone.width, height: phone.height }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, colorScheme: "dark" });
+    const page = await context.newPage();
+    await page.goto("/");
+    await expect(page.getByTestId("connection")).toHaveText("Connected");
+    await startPractice(page, 3);
+    await page.waitForFunction(() => document.querySelectorAll("[data-testid=board] [data-card]").length >= 3, null, { timeout: 60_000 });
+    const layout = await page.evaluate(() => {
+      const vw = window.innerWidth;
+      const seats = [...document.querySelectorAll<HTMLElement>("[data-testid^=seat-]")].filter((e) => /^seat-\d$/.test(e.dataset.testid ?? "")).map((e) => e.querySelector(".seat__plate")!.getBoundingClientRect());
+      const hit = (a: DOMRect, b: DOMRect) => a.left < b.right - 2 && b.left < a.right - 2 && a.top < b.bottom - 2 && b.top < a.bottom - 2;
+      const overlaps = seats.flatMap((a, i) => seats.slice(i + 1).filter((b) => hit(a, b))).length;
+      const board = document.querySelector("[data-testid=board]")!.getBoundingClientRect();
+      return { vw, docWidth: document.documentElement.scrollWidth, inside: seats.every((r) => r.left >= 0 && r.right <= vw), overlaps, onBoard: seats.filter((r) => hit(r, board)).length };
+    });
+    expect(layout.docWidth).toBeLessThanOrEqual(layout.vw);
+    expect(layout).toMatchObject({ inside: true, overlaps: 0, onBoard: 0 });
+    await page.getByTestId("stage").scrollIntoViewIfNeeded();
+    await page.screenshot({ path: join(SHOTS, `m35-mobile-${phone.name}.png`) });
+    await page.getByTestId("stop").click();
+    await expect(page.getByTestId("phase")).toHaveText(/finished/, { timeout: 60_000 });
+    await context.close();
+  });
+}
 
 test("mobile layout: tall table, no horizontal scrolling, every seat on screen", async ({ browser }) => {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true, colorScheme: "dark" });

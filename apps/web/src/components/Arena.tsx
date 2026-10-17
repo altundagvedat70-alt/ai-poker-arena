@@ -8,7 +8,7 @@ import { initialState, reduce } from "@/lib/live/reducer";
 import { ArenaSocket } from "@/lib/live/socket";
 import { Rail } from "./Rail";
 import { Starfield } from "./Starfield";
-import { Table, type Playing } from "./Table";
+import { Table, type DisplayedAction, type Playing } from "./Table";
 
 /*
  * The spectator page. State comes only from the arena's spectator socket
@@ -34,6 +34,8 @@ export function Arena({ wsUrl }: { wsUrl: string }) {
   const [state, dispatch] = useReducer(reduce, initialState);
   const [displayed, setDisplayed] = useState<SpectatorView | null>(null);
   const [playing, setPlaying] = useState<Playing | null>(null);
+  const [actions, setActions] = useState<Record<number, DisplayedAction>>({});
+  const actionKey = useRef(0);
   const [reducedMotion, setReducedMotion] = useState(false);
   const [notice, setNotice] = useState<{ text: string; tone: "info" | "error" } | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -44,23 +46,51 @@ export function Arena({ wsUrl }: { wsUrl: string }) {
   const tableRef = useRef<HTMLDivElement>(null);
   const runIdRef = useRef<string | null>(null);
 
+  // Reduced motion: the OS setting, or this page's own toggle (remembered in this browser).
+  const [motionOff, setMotionOff] = useState(false);
+  const motionOffRef = useRef(false);
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem("arena.motion") === "off";
+      setMotionOff(saved);
+    } catch {
+      // Storage unavailable (private mode): default on.
+    }
+  }, []);
+  useEffect(() => {
+    motionOffRef.current = motionOff;
+    document.documentElement.dataset.motion = motionOff ? "reduced" : "full";
+    try {
+      window.localStorage.setItem("arena.motion", motionOff ? "off" : "on");
+    } catch {
+      // ignore
+    }
+  }, [motionOff]);
   useEffect(() => {
     const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
-    setReducedMotion(mq.matches);
-    const on = () => setReducedMotion(mq.matches);
+    setReducedMotion(mq.matches || motionOff);
+    const on = () => setReducedMotion(mq.matches || motionOffRef.current);
     mq.addEventListener("change", on);
     return () => mq.removeEventListener("change", on);
-  }, []);
+  }, [motionOff]);
 
   useEffect(() => {
     const queue = new AnimationQueue({
       onPlay: (cue, durationMs) => setPlaying({ cue, durationMs, id: ++playId.current }),
-      onCommit: (view) => {
+      onCommit: (view, cue) => {
         if (view) setDisplayed(view);
         setPlaying(null);
+        // Action badges follow the animation: they appear when the cue lands.
+        const e = cue?.event;
+        if (e?.type === "HandStarted") setActions({});
+        else if (e?.type === "StreetDealt") setActions((a) => Object.fromEntries(Object.entries(a).filter(([, x]) => x.action === "fold" || x.allIn)));
+        else if (e?.type === "ActionTaken") {
+          const handId = view?.handId ?? cue?.before?.handId ?? null;
+          setActions((a) => ({ ...a, [e.seat]: { handId, action: e.action, chipsAdded: e.chipsAdded, streetBet: e.streetBet, allIn: e.allIn, source: e.source, key: ++actionKey.current } }));
+        }
       },
       hidden: () => document.hidden,
-      reducedMotion: () => window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+      reducedMotion: () => motionOffRef.current || window.matchMedia("(prefers-reduced-motion: reduce)").matches,
     });
     queueRef.current = queue;
     const socket = new ArenaSocket(wsUrl, {
@@ -70,6 +100,7 @@ export function Arena({ wsUrl }: { wsUrl: string }) {
         if (message.type === "snapshot") {
           runIdRef.current = message.run?.runId ?? null;
           queue.reset(message.view);
+          setActions({});
         } else if (message.type === "run" && message.run.runId !== runIdRef.current) {
           runIdRef.current = message.run.runId;
           queue.reset(null);
@@ -138,7 +169,10 @@ export function Arena({ wsUrl }: { wsUrl: string }) {
 
   return (
     <div className="arena">
-      <Starfield />
+      <a className="skip-link" href="#table">
+        Skip to the table
+      </a>
+      <Starfield paused={motionOff} />
       <header className="topbar">
         <div className="brand">
           <svg viewBox="0 0 40 40" className="brand__mark" aria-hidden="true">
@@ -184,6 +218,9 @@ export function Arena({ wsUrl }: { wsUrl: string }) {
           <button className="btn btn--ghost" onClick={watchLive} data-testid="watch">
             Watch Live
           </button>
+          <button className="btn btn--ghost btn--icon" onClick={() => setMotionOff((m) => !m)} aria-pressed={motionOff} title="Reduce motion" data-testid="motion">
+            Motion {motionOff ? "off" : "on"}
+          </button>
         </nav>
       </header>
 
@@ -202,15 +239,14 @@ export function Arena({ wsUrl }: { wsUrl: string }) {
       )}
 
       <main className="main">
-        <div className="table-col" ref={tableRef}>
+        <div className="table-col" ref={tableRef} id="table" tabIndex={-1}>
           <Table
             view={displayed}
             roster={roster}
             playing={playing}
             lastResult={lastResult}
             telemetry={state.telemetry}
-            lastAction={state.lastAction}
-            turn={state.turn}
+            actions={actions}
             serverOffsetMs={state.serverOffsetMs}
             idleMessage={idleMessage}
             reducedMotion={reducedMotion}
@@ -235,7 +271,7 @@ export function Arena({ wsUrl }: { wsUrl: string }) {
             </div>
           </div>
         </div>
-        <Rail log={state.log} roster={roster} status={status} hands={state.hands} view={displayed} />
+        <Rail log={state.log} roster={roster} status={status} hands={state.hands} view={displayed} runId={run?.runId ?? null} />
       </main>
 
       <div className="sr-only" aria-live="polite">

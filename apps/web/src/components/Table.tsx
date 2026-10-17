@@ -1,12 +1,24 @@
 "use client";
 
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
-import type { HandResult, PublicSeat, RosterEntry, SpectatorView } from "@arena/protocol";
+import type { ActionSource, HandResult, PublicSeat, RosterEntry, SpectatorView } from "@arena/protocol";
 import type { Cue } from "@/lib/live/animation";
-import { chips, seconds, shortLabel, signedChips, usd } from "@/lib/live/format";
+import { chips, seconds, signedChips, sourceLabel, usd } from "@/lib/live/format";
 import { DECK, POT, SEAT_ANCHORS, betAnchor, buttonAnchor, toPx, type Layout, type Point } from "@/lib/live/geometry";
-import type { SeatAction, SeatTelemetry } from "@/lib/live/reducer";
+import type { SeatTelemetry } from "@/lib/live/reducer";
+import { sigilFor } from "@/lib/live/sigil";
 import { CardBack, CardSlot, ChipDisc, ChipStack, PlayingCard, Sigil, StreetArc, TimeoutArc } from "./primitives";
+
+export interface DisplayedAction {
+  handId: string | null;
+  action: string;
+  chipsAdded: number;
+  streetBet: number;
+  allIn: boolean;
+  source: ActionSource;
+  /** Changes with every action, to replay the badge's entrance. */
+  key: number;
+}
 
 export interface Playing {
   cue: Cue;
@@ -20,8 +32,8 @@ interface TableProps {
   playing: Playing | null;
   lastResult: HandResult | null;
   telemetry: Record<number, SeatTelemetry>;
-  lastAction: Record<number, SeatAction>;
-  turn: { seat: number; since: number } | null;
+  /** The latest action per seat, as displayed (committed with its animation). */
+  actions: Record<number, DisplayedAction>;
   serverOffsetMs: number;
   idleMessage: string | null;
   reducedMotion: boolean;
@@ -83,7 +95,11 @@ export function Table(props: TableProps) {
         {Array.from({ length: 5 }, (_, i) => {
           const card = view?.board[i];
           const best = handOver && card ? bestCards.has(card) : false;
-          return card ? <PlayingCard key={`${view!.handId}-${card}`} card={card} size={layout === "wide" ? "lg" : "md"} highlight={best} /> : <CardSlot key={`slot-${i}`} size={layout === "wide" ? "lg" : "md"} />;
+          return card ? (
+            <PlayingCard key={`${view!.handId}-${card}`} card={card} size={layout === "wide" ? "lg" : "md"} highlight={best} dim={showdown && bestCards.size > 0 && !best} />
+          ) : (
+            <CardSlot key={`slot-${i}`} size={layout === "wide" ? "lg" : "md"} />
+          );
         })}
       </div>
       <div className={`pot${handOver ? " pot--hidden" : ""}`} style={pct(POT[layout])} aria-live="polite" data-testid="pot">
@@ -95,7 +111,7 @@ export function Table(props: TableProps) {
           <line x1="52" y1="14" x2="52" y2="30" />
         </svg>
         <span className="pot__label">Pot</span>
-        <span className="pot__value num" data-testid="pot-value" data-pot={pot} data-total={inPlay}>
+        <span key={inPlay} className="pot__value num" data-testid="pot-value" data-pot={pot} data-total={inPlay}>
           {chips(inPlay)}
         </span>
         {inPlay !== pot && pot > 0 && <span className="pot__sides num">collected {chips(pot)}</span>}
@@ -130,7 +146,7 @@ export function Table(props: TableProps) {
           winner={winners.has(s.seat)}
           result={handOver && lastResult ? (lastResult.net.find((n) => n.seat === s.seat)?.amount ?? null) : null}
           telemetry={props.telemetry[s.seat] ?? null}
-          lastAction={view && props.lastAction[s.seat]?.handNo === view.handNo ? props.lastAction[s.seat]! : null}
+          action={view && props.actions[s.seat]?.handId === view.handId ? props.actions[s.seat]! : null}
           turnSince={acting === s.seat ? turnSince : null}
           bestCards={bestCards}
           dimShown={showdown && !winners.has(s.seat)}
@@ -194,9 +210,31 @@ function TableSurface({ layout, rimPoint }: { layout: Layout; rimPoint: Point | 
         <clipPath id={`slab-clip-${layout}`}>
           <rect x={cx - rx} y={cy - ry} width={rx * 2} height={ry * 2} rx={wide ? ry : rx} />
         </clipPath>
+        {/* Ceramic grain: a faint, static noise (procedural, original). */}
+        <filter id={`grain-${layout}`} x="0" y="0" width="100%" height="100%">
+          <feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" seed="7" result="noise" />
+          <feColorMatrix type="matrix" values="0 0 0 0 0.91  0 0 0 0 0.89  0 0 0 0 0.85  0 0 0 0.05 0" />
+        </filter>
+        <linearGradient id={`sheen-${layout}`} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="#ffffff" stopOpacity="0.07" />
+          <stop offset="38%" stopColor="#ffffff" stopOpacity="0.012" />
+          <stop offset="100%" stopColor="#000000" stopOpacity="0.18" />
+        </linearGradient>
+        <radialGradient id={`floor-${layout}`} cx="50%" cy="50%" r="50%">
+          <stop offset="0%" stopColor="#000" stopOpacity="0.55" />
+          <stop offset="100%" stopColor="#000" stopOpacity="0" />
+        </radialGradient>
       </defs>
+      {/* Contact shadow under the slab */}
+      <ellipse cx={cx} cy={cy + (wide ? 34 : 40)} rx={rx * 1.12} ry={ry * 1.08} fill={`url(#floor-${layout})`} />
       <rect x={cx - rx - 14} y={cy - ry - 14} width={(rx + 14) * 2} height={(ry + 14) * 2} rx={(wide ? ry : rx) + 14} className="table-surface__rim" />
+      <rect x={cx - rx - 13} y={cy - ry - 13} width={(rx + 13) * 2} height={(ry + 13) * 2} rx={(wide ? ry : rx) + 13} className="table-surface__rim-edge" />
       <rect x={cx - rx} y={cy - ry} width={rx * 2} height={ry * 2} rx={wide ? ry : rx} fill={`url(#slab-${layout})`} className="table-surface__slab" />
+      <g clipPath={`url(#slab-clip-${layout})`}>
+        <rect x={cx - rx} y={cy - ry} width={rx * 2} height={ry * 2} filter={`url(#grain-${layout})`} />
+        <rect x={cx - rx} y={cy - ry} width={rx * 2} height={ry * 2} fill={`url(#sheen-${layout})`} />
+        <rect x={cx - rx + 3} y={cy - ry + 3} width={rx * 2 - 6} height={ry * 2 - 6} rx={(wide ? ry : rx) - 3} className="table-surface__inner" />
+      </g>
       <g clipPath={`url(#slab-clip-${layout})`} mask={`url(#grid-mask-${layout})`} className="table-surface__grid">
         {[0.18, 0.34, 0.5, 0.66, 0.82, 1].map((k) => (
           <ellipse key={k} cx={cx} cy={cy} rx={rx * k} ry={ry * k} />
@@ -242,7 +280,7 @@ interface SeatProps {
   winner: boolean;
   result: number | null;
   telemetry: SeatTelemetry | null;
-  lastAction: SeatAction | null;
+  action: DisplayedAction | null;
   turnSince: number | null;
   deadlineAt: number | null;
   serverOffsetMs: number;
@@ -256,16 +294,19 @@ function Seat(p: SeatProps) {
   const occ = s.occupant;
   const label = occ ? (occ.kind === "ai" ? occ.label : occ.displayName) : "Open seat";
   const modelId = occ?.kind === "ai" ? occ.modelId : null;
-  const status = seatStatusText(s, p.acting, p.lastAction);
+  const status = seatStatusText(s, p.acting);
   const anchor = SEAT_ANCHORS[p.layout][s.seat]!;
   // Hole cards sit toward the table, except for the side seats of the tall layout (outward, clear of the board).
   const outward = p.layout === "tall" && anchor.x !== 50;
   const cardsSide = (anchor.y > 50) !== outward ? "above" : "below";
+  const hue = modelId && p.roster ? sigilFor(modelId, p.roster.family).color : "var(--bone)";
+  const action = p.action;
+  const actionText = action ? actionBadge(action) : null;
   return (
     <section
       className={`seat${p.acting ? " seat--acting" : ""}${p.winner ? " seat--winner" : ""}${s.status === "folded" ? " seat--folded" : ""}${s.status === "all_in" ? " seat--allin" : ""} seat--cards-${cardsSide}`}
-      style={pct(anchor)}
-      aria-label={`Seat ${s.seat}: ${label}, stack ${chips(s.stack)}${status ? `, ${status}` : ""}`}
+      style={{ ...pct(anchor), ["--hue" as string]: hue }}
+      aria-label={`Seat ${s.seat}: ${label}, stack ${chips(s.stack)}${status ? `, ${status}` : ""}${actionText ? `, ${actionText}` : ""}`}
       data-testid={`seat-${s.seat}`}
       data-stack={s.stack}
       data-status={s.status}
@@ -278,22 +319,37 @@ function Seat(p: SeatProps) {
             : null}
       </div>
       <div className="seat__plate">
+        {p.acting && <span className="seat__toact">to act</span>}
         <div className="seat__sigil">
-          {modelId && p.roster ? <Sigil modelId={modelId} family={p.roster.family} size={p.layout === "wide" ? 46 : 34} thinking={p.acting} /> : <span className="seat__monogram">{label.slice(0, 1)}</span>}
-          {p.acting && <ThinkingArc since={p.turnSince} deadlineAt={p.deadlineAt} offset={p.serverOffsetMs} size={p.layout === "wide" ? 58 : 44} />}
+          <span className="seat__disc" aria-hidden="true" />
+          {modelId && p.roster ? <Sigil modelId={modelId} family={p.roster.family} size={p.layout === "wide" ? 44 : 26} thinking={p.acting} /> : <span className="seat__monogram">{label.slice(0, 1)}</span>}
+          {p.acting && <ThinkingArc since={p.turnSince} deadlineAt={p.deadlineAt} offset={p.serverOffsetMs} size={p.layout === "wide" ? 60 : 38} />}
         </div>
         <div className="seat__body">
+          <div className="seat__family">{p.roster?.family ?? (occ?.kind === "human" ? "Human" : "")}</div>
           <div className="seat__name" title={modelId ?? undefined}>
-            {shortLabel(label)}
+            {label}
           </div>
           <div className="seat__stack num" data-testid={`stack-${s.seat}`}>
             {chips(s.stack)}
           </div>
-          <div className={`seat__status${p.lastAction && p.lastAction.source.startsWith("fallback_") ? " seat__status--warn" : ""}`}>
-            {p.acting ? <ThinkingLabel since={p.turnSince} /> : p.result !== null && p.result !== 0 ? <span className={p.result > 0 ? "pos" : "neg"}>{signedChips(p.result)}</span> : status}
+          <div className="seat__status">
+            {p.acting ? (
+              <ThinkingLabel since={p.turnSince} />
+            ) : p.result !== null && p.result !== 0 ? (
+              <span className={p.result > 0 ? "pos" : "neg"}>{signedChips(p.result)}</span>
+            ) : (
+              status
+            )}
           </div>
         </div>
       </div>
+      {action && actionText && !p.acting && p.result === null && (
+        <div key={action.key} className={`seat__action seat__action--${action.allIn ? "allin" : action.action}${action.source.startsWith("fallback_") ? " seat__action--fallback" : ""}`} data-testid={`action-${s.seat}`}>
+          {actionText}
+          {action.source.startsWith("fallback_") && <span className="seat__action-note">{sourceLabel(action.source)}</span>}
+        </div>
+      )}
       {p.telemetry && (p.telemetry.lastLatencyMs !== null || p.telemetry.lastCostUsd !== null) && (
         <div className="seat__telemetry num" aria-label="Last decision latency and cost">
           <span title="Last decision latency">{seconds(p.telemetry.lastLatencyMs)}</span>
@@ -305,7 +361,25 @@ function Seat(p: SeatProps) {
   );
 }
 
-function seatStatusText(s: PublicSeat, acting: boolean, last: SeatAction | null): string {
+function actionBadge(a: DisplayedAction): string {
+  if (a.allIn) return `All-in ${chips(a.streetBet)}`;
+  switch (a.action) {
+    case "fold":
+      return "Fold";
+    case "check":
+      return "Check";
+    case "call":
+      return `Call ${chips(a.chipsAdded)}`;
+    case "bet":
+      return `Bet ${chips(a.streetBet)}`;
+    case "raise":
+      return `Raise ${chips(a.streetBet)}`;
+    default:
+      return a.action;
+  }
+}
+
+function seatStatusText(s: PublicSeat, acting: boolean): string {
   if (acting) return "thinking";
   if (s.status === "folded") return "folded";
   if (s.status === "all_in") return "all-in";
@@ -313,7 +387,7 @@ function seatStatusText(s: PublicSeat, acting: boolean, last: SeatAction | null)
   if (s.status === "busted") return "busted";
   if (s.status === "waiting") return "next hand";
   if (s.status === "reserved") return "joining next hand";
-  return last ? last.text : "";
+  return "";
 }
 
 function useNow(active: boolean, everyMs = 100): number {
@@ -371,6 +445,8 @@ interface Flight {
   toOffset?: Point;
   /** For face-up cards: the card shown (public: dealt to the board or revealed at showdown). */
   card?: string;
+  /** Chips: the amount moving, shown on the leading chip. */
+  amount?: number;
   delay: number;
   fade?: boolean;
 }
@@ -396,7 +472,9 @@ function flightsFor(cue: Cue, layout: Layout): Flight[] {
       if (e.action === "fold") return [0, 1].map((i) => ({ key: `fold-${i}`, kind: "card" as const, from: seatAt(e.seat), to: { x: 50, y: 50 }, delay: i * 40, fade: true }));
       if (e.action === "check") return [{ key: "check", kind: "ripple", from: seatAt(e.seat), to: seatAt(e.seat), delay: 0 }];
       return [
-        ...(e.chipsAdded > 0 ? [{ key: "bet", kind: "chip" as const, from: seatAt(e.seat), to: betAnchor(layout, e.seat), delay: 0 }] : []),
+        ...(e.chipsAdded > 0
+          ? [0, 1, 2].map((k) => ({ key: `bet-${k}`, kind: "chip" as const, from: seatAt(e.seat), to: betAnchor(layout, e.seat), delay: k * 45, ...(k === 0 ? { amount: e.chipsAdded } : {}) }))
+          : []),
         ...(e.action === "raise" || e.allIn ? [{ key: "flare", kind: "flare" as const, from: seatAt(e.seat), to: seatAt(e.seat), delay: 0 }] : []),
       ];
     case "UncalledBetReturned":
@@ -415,12 +493,19 @@ function flightsFor(cue: Cue, layout: Layout): Flight[] {
       const bets = (cue.before?.seats ?? []).filter((s) => s.streetBet > 0);
       return [
         ...bets.map((s, i) => ({ key: `sweep-${s.seat}`, kind: "chip" as const, from: betAnchor(layout, s.seat), to: POT[layout], delay: i * 30 })),
-        ...e.winners.flatMap((w, i) => [0, 1, 2].map((k) => ({ key: `award-${i}-${k}`, kind: "chip" as const, from: POT[layout], to: seatAt(w.seat), delay: 200 + k * 70 + i * 40 }))),
+        ...mergeWinners(e.winners).flatMap((w, i) => [0, 1, 2, 3].map((k) => ({ key: `award-${i}-${k}`, kind: "chip" as const, from: POT[layout], to: seatAt(w.seat), delay: 200 + k * 60 + i * 40, ...(k === 0 ? { amount: w.amount } : {}) }))),
       ];
     }
     default:
       return [];
   }
+}
+
+/** One award per winning seat (pot fragments summed). */
+function mergeWinners(winners: { seat: number; amount: number }[]): { seat: number; amount: number }[] {
+  const m = new Map<number, number>();
+  for (const w of winners) m.set(w.seat, (m.get(w.seat) ?? 0) + w.amount);
+  return [...m].map(([seat, amount]) => ({ seat, amount }));
 }
 
 function FlightLayer({ playing, layout, size }: { playing: Playing; layout: Layout; size: { width: number; height: number } }) {
@@ -465,7 +550,10 @@ function FlightLayer({ playing, layout, size }: { playing: Playing; layout: Layo
         return (
           <span key={f.key} ref={(el) => void (refs.current[i] = el)} className={`flight flight--${f.kind}`} style={{ left: a.x, top: a.y }}>
             {f.kind === "chip" ? (
-              <ChipDisc tone="#E9E4D8" notches={4} size={16} />
+              <>
+                <ChipDisc tone="#E9E4D8" notches={4} size={18} />
+                {f.amount !== undefined && <span className="flight__amount num">+{chips(f.amount)}</span>}
+              </>
             ) : f.kind === "card" ? (
               <CardBack size="sm" />
             ) : f.kind === "face" && f.card ? (

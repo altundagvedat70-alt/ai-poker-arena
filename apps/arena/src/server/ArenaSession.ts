@@ -3,7 +3,10 @@ import { AgentTelemetry, BudgetManager, type AgentDecision, type ModelConfig, ty
 import { startMockOpenRouter, type MockOpenRouter } from "@arena/mock-openrouter";
 import { projectForAgent, projectForSpectator, visibleTo } from "@arena/projector";
 import type { DecisionSummary, EventEnvelope, HandResult, RosterEntry, RunInfo, RunMode, RunPhase, SpectatorView } from "@arena/protocol";
+import type { ArenaDb } from "@arena/db";
 import { AgentManager } from "../agents/AgentManager";
+import { HandRecorder } from "../recording/HandRecorder";
+import { listHands } from "./history";
 import { buildRoster } from "../agents/roster";
 import { RunStatusReporter, statusFileWriter, type RunStatusSnapshot } from "../runs/RunStatus";
 import { CheckedClient, InformationCheck, LIMITS } from "../runs/shared";
@@ -49,6 +52,16 @@ export interface SessionOptions {
   interHandMs: number;
   /** Practice only: mock decision latency, for a watchable table. */
   practiceLatencyMs?: number;
+  /** Persist hands, events, seat sessions and decisions (the M1 HandRecorder). */
+  db?: ArenaDb;
+}
+
+export interface PersistenceReport {
+  enabled: boolean;
+  writeErrors: number;
+  /** Set when the run finished: completed hands stored for this run, and how many conserve chips. */
+  storedHands: number | null;
+  conservedHands: number | null;
 }
 
 export function rosterEntry(model: ModelConfig, seat: number): RosterEntry {
@@ -86,6 +99,8 @@ export class ArenaSession {
   /** Public events of the transition in progress, published together once it completes. */
   private pending: { env: EventEnvelope; result: HandResult | null }[] = [];
   private resolveDone!: () => void;
+  private recorder: HandRecorder | null = null;
+  readonly persistence: PersistenceReport = { enabled: false, writeErrors: 0, storedHands: null, conservedHands: null };
   /** Resolves once the run has finished and everything has stopped. */
   readonly done = new Promise<void>((r) => (this.resolveDone = r));
 
@@ -167,7 +182,22 @@ export class ArenaSession {
             behavior: () => (o.practiceLatencyMs ? { kind: "slow", delayMs: o.practiceLatencyMs, then: { kind: "legal" } } : { kind: "legal" }),
           })
         : null;
-    return new ArenaSession(o, listener, mock);
+    const session = new ArenaSession(o, listener, mock);
+    if (o.db) await session.attachRecorder(o.db);
+    return session;
+  }
+
+  /** Record this run through the M1 HandRecorder. Called before the table starts. */
+  private async attachRecorder(db: ArenaDb): Promise<void> {
+    const recorder = new HandRecorder(db, (error) => {
+      this.persistence.writeErrors++;
+      console.error(String((error as Error).message)); // RecorderWriteError: operation and Postgres code only
+    });
+    await recorder.registerTable(this.actor.config);
+    this.actor.subscribe(recorder);
+    this.telemetry.onRecord((r) => recorder.aiDecision(r));
+    this.recorder = recorder;
+    this.persistence.enabled = true;
   }
 
   get runInfo(): RunInfo {
@@ -329,6 +359,12 @@ export class ArenaSession {
       this.actor.stop();
       await this.manager.idle();
       await this.mock?.close();
+      if (this.recorder && this.o.db) {
+        await this.recorder.flush();
+        const stored = await listHands(this.o.db, { limit: 100, runId: this.o.runId });
+        this.persistence.storedHands = stored.length;
+        this.persistence.conservedHands = stored.filter((h) => h.chipsConserved).length;
+      }
       const completed = reason === "hand limit reached";
       this.status.finish(completed ? "completed" : "stopped", reason);
       this.setPhase("finished");

@@ -140,6 +140,11 @@ const ModelRunStatsSchema = z
     meanLatencyMs: z.number(),
     costUsd: z.number(),
     netChips: z.number().int(),
+    hands: z.number().int(),
+    vpip: z.number().int(),
+    pfr: z.number().int(),
+    wins: z.number().int(),
+    showdowns: z.number().int(),
   })
   .strict();
 
@@ -278,3 +283,47 @@ export const QuoteSchema = z
   })
   .strict();
 export type Quote = z.infer<typeof QuoteSchema>;
+
+/* ── Saved hand history (public: GET /api/hands, GET /api/hands/:id) ───── */
+
+export const HandSummarySchema = z
+  .object({
+    handId: z.string(),
+    runId: z.string(),
+    handNo: z.number().int(),
+    startedAt: z.string(),
+    endedAt: z.string(),
+    board: z.array(CardSchema),
+    totalPot: z.number().int(),
+    winners: z.array(z.object({ seat: SeatNoSchema, amount: z.number().int(), handRank: z.string().nullable() }).strict()),
+    seats: z.array(z.object({ seat: SeatNoSchema, label: z.string(), modelId: z.string().nullable(), net: z.number().int() }).strict()),
+    /** Σ net = 0 and Σ end stacks = Σ start stacks, checked from the stored rows. */
+    chipsConserved: z.boolean(),
+  })
+  .strict();
+export type HandSummary = z.infer<typeof HandSummarySchema>;
+
+/** A completed hand for spectators: public events only (cards appear only if shown down), decision timing and cost. */
+export const HandDetailSchema = z
+  .object({
+    hand: HandSummarySchema,
+    events: z.array(PublicEventSchema),
+    decisions: z.array(
+      z
+        .object({
+          seat: SeatNoSchema,
+          modelId: z.string().nullable(),
+          street: z.string(),
+          action: z.string(),
+          source: ActionSourceSchema,
+          latencyMs: z.number().int().nullable(),
+          promptTokens: z.number().int().nullable(),
+          completionTokens: z.number().int().nullable(),
+          costUsd: z.number().nullable(),
+          costEstimated: z.boolean(),
+        })
+        .strict(),
+    ),
+  })
+  .strict();
+export type HandDetail = z.infer<typeof HandDetailSchema>;

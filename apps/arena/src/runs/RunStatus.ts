@@ -1,7 +1,8 @@
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { AgentTelemetry, BudgetManager, DecisionRecord } from "@arena/ai";
-import type { ActionKind, ActionSource, Street } from "@arena/protocol";
+import type { ActionKind, ActionSource, HandEvent, Street } from "@arena/protocol";
+import { participantFlags } from "@arena/stats";
 import type { TableActor } from "../table/TableActor";
 
 /*
@@ -28,6 +29,12 @@ export interface ModelRunStats {
   costUsd: number;
   /** Net chips won or lost in completed hands. */
   netChips: number;
+  /** Completed hands dealt in, and of those: voluntarily put chips in preflop, raised preflop, won chips, went to showdown. */
+  hands: number;
+  vpip: number;
+  pfr: number;
+  wins: number;
+  showdowns: number;
 }
 
 export interface RunStatusSnapshot {
@@ -91,10 +98,11 @@ export class RunStatusReporter {
   private lastAction: RunStatusSnapshot["lastAction"] = null;
   private lastDecision: RunStatusSnapshot["lastDecision"] = null;
   private readonly byModel = new Map<string, ModelRunStats & { latencyTotal: number }>();
+  private handEvents: HandEvent[] = [];
   private stats(model: string): ModelRunStats & { latencyTotal: number } {
     let s = this.byModel.get(model);
     if (!s) {
-      s = { decisions: 0, model: 0, fallbacks: 0, timeouts: 0, errors: 0, meanLatencyMs: 0, costUsd: 0, netChips: 0, latencyTotal: 0 };
+      s = { decisions: 0, model: 0, fallbacks: 0, timeouts: 0, errors: 0, meanLatencyMs: 0, costUsd: 0, netChips: 0, hands: 0, vpip: 0, pfr: 0, wins: 0, showdowns: 0, latencyTotal: 0 };
       this.byModel.set(model, s);
     }
     return s;
@@ -113,6 +121,8 @@ export class RunStatusReporter {
     this.unsubscribe = o.actor.subscribe({
       event: (env) => {
         const e = env.event;
+        // Public events of the hand in progress, for the per-model play statistics at its end.
+        if (env.visibility.kind === "public" && env.handId && e.type !== "HandEnded" && e.type !== "SeatChanged" && e.type !== "TableStatusChanged") this.handEvents.push(e as HandEvent);
         if (e.type === "HandStarted") this.currentHand = { handNo: e.handNo, street: "preflop" };
         else if (e.type === "StreetDealt" && this.currentHand) this.currentHand = { ...this.currentHand, street: e.street };
         else if (e.type === "ActionTaken") {
@@ -127,7 +137,21 @@ export class RunStatusReporter {
             source: e.source,
           };
         } else if (e.type === "HandEnded") {
-          for (const n of e.net) this.stats(o.modelAt(n.seat)).netChips += n.amount;
+          this.handEvents.push(e);
+          const winners = new Set(e.winners.map((w) => w.seat));
+          for (const n of e.net) {
+            const st = this.stats(o.modelAt(n.seat));
+            st.netChips += n.amount;
+            st.hands++;
+            if (winners.has(n.seat)) st.wins++;
+          }
+          for (const f of participantFlags(this.handEvents)) {
+            const st = this.stats(o.modelAt(f.seat));
+            if (f.vpip) st.vpip++;
+            if (f.pfr) st.pfr++;
+            if (f.wentToShowdown) st.showdowns++;
+          }
+          this.handEvents = [];
         } else if (e.type === "TableStatusChanged" && e.status === "paused" && this.state === "running") {
           // The runner names the final cause in finish(); keep the table's reason meanwhile.
           this.stopReason = e.reason;

@@ -1,14 +1,15 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import type { HandResult, LiveStatus, RosterEntry, SpectatorView } from "@arena/protocol";
+import { HandDetailSchema, HandSummarySchema, type HandDetail, type HandResult, type HandSummary, type LiveStatus, type RosterEntry, type SpectatorView } from "@arena/protocol";
+import { sigilFor } from "@/lib/live/sigil";
 import { chips, seconds, signedChips, usd } from "@/lib/live/format";
 import type { LogEntry } from "@/lib/live/reducer";
 import { PlayingCard, Sigil } from "./primitives";
 
 type Tab = "log" | "models" | "hands";
 
-export function Rail({ log, roster, status, hands, view }: { log: LogEntry[]; roster: RosterEntry[]; status: LiveStatus | null; hands: HandResult[]; view: SpectatorView | null }) {
+export function Rail({ log, roster, status, hands, view, runId }: { log: LogEntry[]; roster: RosterEntry[]; status: LiveStatus | null; hands: HandResult[]; view: SpectatorView | null; runId: string | null }) {
   const [tab, setTab] = useState<Tab>("log");
   const tabs: { id: Tab; label: string }[] = [
     { id: "log", label: "Live log" },
@@ -28,7 +29,12 @@ export function Rail({ log, roster, status, hands, view }: { log: LogEntry[]; ro
       <div className="rail__panel" role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`}>
         {tab === "log" && <LogPanel log={log} />}
         {tab === "models" && <ModelsPanel roster={roster} status={status} view={view} />}
-        {tab === "hands" && <HandsPanel hands={hands} roster={roster} />}
+        {tab === "hands" && (
+          <>
+            <HandsPanel hands={hands} roster={roster} />
+            <SavedHands refreshKey={`${runId}:${hands.length}`} />
+          </>
+        )}
       </div>
     </aside>
   );
@@ -71,13 +77,16 @@ function LogPanel({ log }: { log: LogEntry[] }) {
 
 function ModelsPanel({ roster, status, view }: { roster: RosterEntry[]; status: LiveStatus | null; view: SpectatorView | null }) {
   if (roster.length === 0) return <p className="rail__empty serif">Six model profiles appear when a run begins.</p>;
+  const ordered = [...roster].sort((a, b) => (status?.decisions.byModel[b.modelId]?.netChips ?? 0) - (status?.decisions.byModel[a.modelId]?.netChips ?? 0));
+  const maxAbs = Math.max(1, ...roster.map((r) => Math.abs(status?.decisions.byModel[r.modelId]?.netChips ?? 0)));
+  const pctOf = (n: number, d: number) => (d > 0 ? `${Math.round((n / d) * 100)}%` : "—");
   return (
     <ul className="profiles" data-testid="profiles">
-      {roster.map((r) => {
+      {ordered.map((r) => {
         const stats = status?.decisions.byModel[r.modelId];
         const seat = view?.seats.find((s) => s.seat === r.seat);
         return (
-          <li key={r.modelId} className="profile">
+          <li key={r.modelId} className="profile" style={{ ["--hue" as string]: sigilFor(r.modelId, r.family).color }}>
             <div className="profile__head">
               <Sigil modelId={r.modelId} family={r.family} size={40} />
               <div>
@@ -110,10 +119,29 @@ function ModelsPanel({ roster, status, view }: { roster: RosterEntry[]; status: 
                 </dd>
               </div>
               <div>
+                <dt>Hands · won</dt>
+                <dd className="num">{stats ? `${stats.hands} · ${stats.wins}` : "—"}</dd>
+              </div>
+              <div>
+                <dt title="Voluntarily put chips in preflop">VPIP</dt>
+                <dd className="num">{stats ? pctOf(stats.vpip, stats.hands) : "—"}</dd>
+              </div>
+              <div>
+                <dt title="Raised preflop">PFR</dt>
+                <dd className="num">{stats ? pctOf(stats.pfr, stats.hands) : "—"}</dd>
+              </div>
+              <div>
+                <dt>Showdowns</dt>
+                <dd className="num">{stats ? stats.showdowns : "—"}</dd>
+              </div>
+              <div className="profile__wide">
                 <dt>Reasoning</dt>
                 <dd>{r.reasoning}</dd>
               </div>
             </dl>
+            <div className="profile__bar" aria-hidden="true">
+              <span style={{ width: `${Math.round((Math.abs(stats?.netChips ?? 0) / maxAbs) * 100)}%`, opacity: (stats?.netChips ?? 0) < 0 ? 0.45 : 1 }} />
+            </div>
             <div className="profile__foot num">
               {r.family} · ${r.pricePerMTok.input} / ${r.pricePerMTok.output} per M tokens
             </div>
@@ -171,5 +199,86 @@ function HandsPanel({ hands, roster }: { hands: HandResult[]; roster: RosterEntr
         </li>
       ))}
     </ol>
+  );
+}
+
+/** Completed hands saved in the database (any run). Public data only. */
+function SavedHands({ refreshKey }: { refreshKey: string }) {
+  const [state, setState] = useState<{ hands: HandSummary[]; status: "loading" | "ready" | "off" | "error" }>({ hands: [], status: "loading" });
+  const [open, setOpen] = useState<string | null>(null);
+  const [detail, setDetail] = useState<HandDetail | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/history?limit=15", { cache: "no-store" })
+      .then(async (res) => {
+        if (res.status === 503) return { hands: [], status: "off" as const };
+        if (!res.ok) return { hands: [], status: "error" as const };
+        const body = (await res.json()) as { hands: unknown[] };
+        return { hands: body.hands.map((h) => HandSummarySchema.parse(h)), status: "ready" as const };
+      })
+      .catch(() => ({ hands: [], status: "error" as const }))
+      .then((next) => !cancelled && setState(next));
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshKey]);
+  const toggle = async (id: string) => {
+    if (open === id) {
+      setOpen(null);
+      return;
+    }
+    setOpen(id);
+    setDetail(null);
+    const res = await fetch(`/api/history/${encodeURIComponent(id)}`, { cache: "no-store" });
+    if (res.ok) setDetail(HandDetailSchema.parse(await res.json()));
+  };
+  if (state.status === "off") return <p className="history__title">Saved history: database not configured</p>;
+  return (
+    <section aria-label="Saved hands" data-testid="history">
+      <h3 className="history__title">Saved hands</h3>
+      {state.status === "loading" && <p className="rail__empty">Loading…</p>}
+      {state.status === "error" && <p className="rail__empty">History is unavailable right now.</p>}
+      <div className="history">
+        {state.hands.map((h) => {
+          const top = [...h.winners].sort((a, b) => b.amount - a.amount)[0];
+          const name = (seat: number) => h.seats.find((s) => s.seat === seat)?.label ?? `Seat ${seat}`;
+          return (
+            <div key={h.handId}>
+              <button className="history__item" aria-expanded={open === h.handId} onClick={() => void toggle(h.handId)} data-testid="history-item">
+                <span>
+                  <span className="num">#{h.handNo}</span> {top ? `${name(top.seat)} +${chips(top.amount)}` : "—"}
+                  {top?.handRank && <em className="serif"> {top.handRank}</em>}
+                </span>
+                <span className="history__meta num">
+                  {h.runId.startsWith("live") ? "live" : "practice"} · pot {chips(h.totalPot)} · {new Date(h.endedAt).toLocaleString()} · chips {h.chipsConserved ? "conserved" : "MISMATCH"}
+                </span>
+              </button>
+              {open === h.handId && (
+                <div className="history__detail" data-testid="history-detail">
+                  {h.board.length > 0 && (
+                    <div className="hand__board">
+                      {h.board.map((c) => (
+                        <PlayingCard key={c} card={c} size="sm" />
+                      ))}
+                    </div>
+                  )}
+                  {!detail && <span className="history__meta">Loading…</span>}
+                  {detail?.decisions.map((d, i) => (
+                    <div key={i} className="history__decision num">
+                      <span>
+                        {name(d.seat)} · {d.street} · {d.action}
+                        {d.source !== "model" ? ` (${d.source.replace(/_/g, " ")})` : ""}
+                      </span>
+                      <span>{seconds(d.latencyMs)}</span>
+                      <span>{d.costUsd === null ? "—" : `${d.costEstimated ? "≈" : ""}${usd(d.costUsd)}`}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </section>
   );
 }

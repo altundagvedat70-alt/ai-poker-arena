@@ -8,13 +8,13 @@ import { useEffect, useRef } from "react";
  * (UI-UX-DIRECTION.md asks for a small WebGL layer; a 2D canvas gives the same
  * sparse field without a dependency, and costs well under a millisecond a frame.)
  */
-export function Starfield() {
+export function Starfield({ paused = false }: { paused?: boolean }) {
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     const canvas = ref.current;
     const ctx = canvas?.getContext("2d");
     if (!canvas || !ctx) return;
-    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const reduced = paused || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     let raf = 0;
     let stars: { x: number; y: number; z: number; r: number; tw: number }[] = [];
     const dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -57,6 +57,6 @@ export function Starfield() {
       window.removeEventListener("resize", resize);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, []);
+  }, [paused]);
   return <canvas ref={ref} className="starfield" aria-hidden="true" />;
 }

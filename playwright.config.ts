@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { defineConfig, devices } from "@playwright/test";
 
 /*
@@ -8,6 +9,15 @@ import { defineConfig, devices } from "@playwright/test";
  */
 
 const ARENA_PORT = 4110;
+
+// Persistence for browser tests: a throwaway `arena_e2e` database on the local test server (from .env).
+let adminUrl: string | undefined;
+try {
+  adminUrl = /^TEST_DATABASE_ADMIN_URL=(.+)$/m.exec(readFileSync(".env", "utf8"))?.[1]?.trim();
+} catch {
+  adminUrl = undefined;
+}
+const e2eDbUrl = adminUrl ? Object.assign(new URL(adminUrl), { pathname: "/arena_e2e" }).toString() : undefined;
 const WEB_PORT = 3010;
 
 export default defineConfig({
@@ -26,7 +36,7 @@ export default defineConfig({
   },
   projects: [{ name: "chrome", use: { ...devices["Desktop Chrome"], channel: "chrome", viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 } }],
   webServer: {
-    command: "pnpm arena:dev --prod",
+    command: "tsx packages/db/src/e2e-db-cli.ts && pnpm arena:dev --prod",
     url: `http://127.0.0.1:${WEB_PORT}`,
     timeout: 240_000,
     reuseExistingServer: false,
@@ -37,6 +47,7 @@ export default defineConfig({
       ARENA_PACE_THINK_MS: "150",
       ARENA_PACE_INTERHAND_MS: "900",
       ARENA_PRACTICE_LATENCY_MS: "40",
+      ...(adminUrl && e2eDbUrl ? { E2E_ADMIN_URL: adminUrl, DATABASE_URL: e2eDbUrl } : { ARENA_PERSISTENCE: "off" }),
     },
   },
 });
