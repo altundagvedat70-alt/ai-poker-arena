@@ -6,6 +6,7 @@ import type { DecisionRecord } from "@arena/ai";
 import type { ArenaTableConfig, HandEndRecord, HandStartRecord, SeatSessionRecord, TableListener } from "../table/types";
 
 const { aiDecisions, arenaTables, handEvents, handParticipants, hands, seatSessions } = schema;
+type Tx = Parameters<Parameters<ArenaDb["transaction"]>[0]>[0];
 
 /**
  * Persists a table's hands, events and seat sessions. Listener callbacks only
@@ -26,14 +27,29 @@ export class HandRecorder implements TableListener {
   constructor(
     private readonly db: ArenaDb,
     private readonly onError: (error: unknown) => void = () => {},
+    /**
+     * Fencing (M4): runs first inside every write transaction and throws if
+     * this server no longer owns the table, so a deposed server cannot write.
+     */
+    private readonly guard?: (tx: Tx) => Promise<void>,
   ) {}
 
-  /** Register the table row. Await before the table starts. */
-  async registerTable(config: ArenaTableConfig): Promise<void> {
-    await this.db
-      .insert(arenaTables)
-      .values({ id: config.tableId, name: config.name, config })
-      .onConflictDoUpdate({ target: arenaTables.id, set: { name: config.name, config } });
+  /** Register the table row (with its ownership key). Await before the table starts. */
+  async registerTable(config: ArenaTableConfig, ownerKey?: string): Promise<void> {
+    await this.write(async (tx) => {
+      await tx
+        .insert(arenaTables)
+        .values({ id: config.tableId, name: config.name, config, ownerKey: ownerKey ?? null })
+        .onConflictDoUpdate({ target: arenaTables.id, set: { name: config.name, config } });
+    });
+  }
+
+  /** One write: a transaction, fenced by the guard when there is one. */
+  private write(work: (tx: Tx) => Promise<void>): Promise<void> {
+    return this.db.transaction(async (tx) => {
+      if (this.guard) await this.guard(tx);
+      await work(tx);
+    });
   }
 
   flush(): Promise<void> {
@@ -57,8 +73,8 @@ export class HandRecorder implements TableListener {
   }
 
   sessionOpened(r: SeatSessionRecord): void {
-    this.enqueue(async () => {
-      await this.db.insert(seatSessions).values({
+    this.enqueue(() => this.write(async (tx) => {
+      await tx.insert(seatSessions).values({
         id: r.sessionId,
         tableId: r.tableId,
         seatNo: r.seat,
@@ -70,18 +86,18 @@ export class HandRecorder implements TableListener {
         startedAt: new Date(r.startedAt),
         buyInTotal: r.buyInTotal,
       }).onConflictDoNothing();
-    }, true, "seat_sessions.open");
+    }), true, "seat_sessions.open");
   }
 
   sessionToppedUp(r: SeatSessionRecord): void {
-    this.enqueue(async () => {
-      await this.db.update(seatSessions).set({ buyInTotal: r.buyInTotal }).where(eq(seatSessions.id, r.sessionId));
-    }, true, "seat_sessions.top_up");
+    this.enqueue(() => this.write(async (tx) => {
+      await tx.update(seatSessions).set({ buyInTotal: r.buyInTotal }).where(eq(seatSessions.id, r.sessionId));
+    }), true, "seat_sessions.top_up");
   }
 
   sessionClosed(r: SeatSessionRecord): void {
-    this.enqueue(async () => {
-      await this.db
+    this.enqueue(() => this.write(async (tx) => {
+      await tx
         .update(seatSessions)
         .set({
           buyInTotal: r.buyInTotal,
@@ -90,12 +106,12 @@ export class HandRecorder implements TableListener {
           endReason: r.endReason,
         })
         .where(eq(seatSessions.id, r.sessionId));
-    }, true, "seat_sessions.close");
+    }), true, "seat_sessions.close");
   }
 
   handStarted(r: HandStartRecord): void {
-    this.enqueue(async () => {
-      await this.db.transaction(async (tx) => {
+    this.enqueue(() => this.write(async (tx) => {
+      {
         await tx.insert(hands).values({
           id: r.handId,
           tableId: r.tableId,
@@ -119,8 +135,8 @@ export class HandRecorder implements TableListener {
             holeCards: p.holeCards,
           })),
         ).onConflictDoNothing();
-      });
-    }, true, "hands.start");
+      }
+    }), true, "hands.start");
   }
 
   event(env: EventEnvelope): void {
@@ -130,15 +146,15 @@ export class HandRecorder implements TableListener {
       this.openBatch = batch;
       this.enqueue(async () => {
         if (this.openBatch === batch) this.openBatch = null;
-        await this.writeEvents(batch);
+        await this.write((tx) => this.writeEvents(tx, batch));
       }, false, "hand_events");
     }
     this.openBatch.push(env);
   }
 
-  private async writeEvents(batch: EventEnvelope[]): Promise<void> {
+  private async writeEvents(tx: Tx, batch: EventEnvelope[]): Promise<void> {
     if (batch.length === 0) return;
-    await this.db.insert(handEvents).values(
+    await tx.insert(handEvents).values(
       batch.map((env) => ({
         handId: env.handId!,
         seq: env.seq,
@@ -156,8 +172,8 @@ export class HandRecorder implements TableListener {
    * during a hand), so the foreign key always holds.
    */
   aiDecision(r: DecisionRecord): void {
-    this.enqueue(async () => {
-      await this.db.insert(aiDecisions).values({
+    this.enqueue(() => this.write(async (tx) => {
+      await tx.insert(aiDecisions).values({
         id: `${r.turnId}:${r.agentId}`,
         handId: r.handId,
         seatNo: r.seat,
@@ -190,14 +206,14 @@ export class HandRecorder implements TableListener {
         provider: r.provider,
         rated: r.rated,
       }).onConflictDoNothing(); // one row per turn and agent
-    }, true, "ai_decisions");
+    }), true, "ai_decisions");
   }
 
   handEnded(r: HandEndRecord): void {
     this.enqueue(async () => {
       const publicEvents = r.events.filter((e) => e.visibility.kind === "public").map((e) => e.event as HandEvent);
       const flags = new Map(participantFlags(publicEvents).map((f) => [f.seat, f]));
-      await this.db.transaction(async (tx) => {
+      await this.write(async (tx) => {
         for (const p of r.participants) {
           const f = flags.get(p.seat);
           await tx

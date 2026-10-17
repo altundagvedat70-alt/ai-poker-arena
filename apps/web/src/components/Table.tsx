@@ -34,6 +34,9 @@ interface TableProps {
   telemetry: Record<number, SeatTelemetry>;
   /** The latest action per seat, as displayed (committed with its animation). */
   actions: Record<number, DisplayedAction>;
+  /** The signed-in player's own seat and private hole cards (from their seat projection only). */
+  mySeat: number | null;
+  myCards: [string, string] | null;
   serverOffsetMs: number;
   idleMessage: string | null;
   reducedMotion: boolean;
@@ -149,6 +152,8 @@ export function Table(props: TableProps) {
           action={view && props.actions[s.seat]?.handId === view.handId ? props.actions[s.seat]! : null}
           turnSince={acting === s.seat ? turnSince : null}
           bestCards={bestCards}
+          mine={props.mySeat === s.seat && s.occupant?.kind === "human"}
+          myCards={props.mySeat === s.seat && s.occupant?.kind === "human" ? props.myCards : null}
           dimShown={showdown && !winners.has(s.seat)}
           deadlineAt={acting === s.seat ? (view?.turnDeadlineAt ?? null) : null}
           serverOffsetMs={props.serverOffsetMs}
@@ -287,6 +292,8 @@ interface SeatProps {
   handRank: string | null;
   bestCards: Set<string>;
   dimShown: boolean;
+  mine: boolean;
+  myCards: [string, string] | null;
 }
 
 function Seat(p: SeatProps) {
@@ -304,7 +311,7 @@ function Seat(p: SeatProps) {
   const actionText = action ? actionBadge(action) : null;
   return (
     <section
-      className={`seat${p.acting ? " seat--acting" : ""}${p.winner ? " seat--winner" : ""}${s.status === "folded" ? " seat--folded" : ""}${s.status === "all_in" ? " seat--allin" : ""} seat--cards-${cardsSide}`}
+      className={`seat${occ?.kind === "human" ? " seat--human" : ""}${p.mine ? " seat--mine" : ""}${p.acting ? " seat--acting" : ""}${p.winner ? " seat--winner" : ""}${s.status === "folded" ? " seat--folded" : ""}${s.status === "all_in" ? " seat--allin" : ""} seat--cards-${cardsSide}`}
       style={{ ...pct(anchor), ["--hue" as string]: hue }}
       aria-label={`Seat ${s.seat}: ${label}, stack ${chips(s.stack)}${status ? `, ${status}` : ""}${actionText ? `, ${actionText}` : ""}`}
       data-testid={`seat-${s.seat}`}
@@ -314,19 +321,21 @@ function Seat(p: SeatProps) {
       <div className="seat__cards" data-testid={`seat-cards-${s.seat}`}>
         {s.shownCards
           ? s.shownCards.map((c) => <PlayingCard key={c} card={c} size="sm" highlight={p.winner && p.bestCards.has(c)} dim={p.dimShown} />)
-          : s.hasCards
-            ? [0, 1].map((i) => <CardBack key={i} size="sm" />)
-            : null}
+          : p.myCards && s.hasCards
+            ? p.myCards.map((c) => <PlayingCard key={c} card={c} size="md" />) // private: only this player's browser has them
+            : s.hasCards
+              ? [0, 1].map((i) => <CardBack key={i} size="sm" />)
+              : null}
       </div>
       <div className="seat__plate">
-        {p.acting && <span className="seat__toact">to act</span>}
+        {p.acting ? <span className="seat__toact">{p.mine ? "your turn" : "to act"}</span> : p.mine && <span className="seat__you">you</span>}
         <div className="seat__sigil">
           <span className="seat__disc" aria-hidden="true" />
-          {modelId && p.roster ? <Sigil modelId={modelId} family={p.roster.family} size={p.layout === "wide" ? 44 : 26} thinking={p.acting} /> : <span className="seat__monogram">{label.slice(0, 1)}</span>}
+          {occ?.kind === "ai" && modelId && p.roster ? <Sigil modelId={modelId} family={p.roster.family} size={p.layout === "wide" ? 44 : 26} thinking={p.acting} /> : <span className="seat__monogram">{label.slice(0, 1)}</span>}
           {p.acting && <ThinkingArc since={p.turnSince} deadlineAt={p.deadlineAt} offset={p.serverOffsetMs} size={p.layout === "wide" ? 60 : 38} />}
         </div>
         <div className="seat__body">
-          <div className="seat__family">{p.roster?.family ?? (occ?.kind === "human" ? "Human" : "")}</div>
+          <div className="seat__family">{occ?.kind === "human" ? (s.connected ? "Human player" : "Human · reconnecting") : (p.roster?.family ?? "")}</div>
           <div className="seat__name" title={modelId ?? undefined}>
             {label}
           </div>

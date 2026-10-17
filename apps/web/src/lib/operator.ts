@@ -39,3 +39,38 @@ export async function forward(path: string, init: { method: "GET" | "POST"; body
     return Response.json({ error: "The arena server is not reachable." }, { status: 502 });
   }
 }
+
+/** Call an arena identity route (server to server, with the token). Returns status and JSON. */
+export async function internal(path: string, body: unknown): Promise<{ status: number; body: Record<string, unknown> }> {
+  const token = process.env.ARENA_OPERATOR_TOKEN;
+  if (!token) return { status: 503, body: { error: "Player sign-in is disabled: the web server has no ARENA_OPERATOR_TOKEN (start with pnpm arena:dev)." } };
+  try {
+    const res = await fetch(`${ARENA}/api/internal/${path}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify(body),
+      cache: "no-store",
+    });
+    return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+  } catch {
+    return { status: 502, body: { error: "The arena server is not reachable." } };
+  }
+}
+
+export const SESSION_COOKIE = "arena_session";
+
+/** The player session token from the httpOnly cookie (never readable by page scripts). */
+export function sessionToken(request: Request): string | null {
+  const cookie = request.headers.get("cookie") ?? "";
+  for (const part of cookie.split(";")) {
+    const [k, ...v] = part.trim().split("=");
+    if (k === SESSION_COOKIE) return decodeURIComponent(v.join("=")) || null;
+  }
+  return null;
+}
+
+export function sessionCookie(request: Request, token: string | null, maxAgeSeconds: number): string {
+  const secure = new URL(request.url).protocol === "https:" || request.headers.get("x-forwarded-proto") === "https";
+  const value = token ? encodeURIComponent(token) : "";
+  return `${SESSION_COOKIE}=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${token ? maxAgeSeconds : 0}${secure ? "; Secure" : ""}`;
+}

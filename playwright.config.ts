@@ -47,6 +47,8 @@ export default defineConfig({
       ARENA_PACE_THINK_MS: "150",
       ARENA_PACE_INTERHAND_MS: "900",
       ARENA_PRACTICE_LATENCY_MS: "40",
+      ARENA_HUMAN_ACTION_MS: "15000",
+      ARENA_TABLE_KEY: "e2e",
       ...(adminUrl && e2eDbUrl ? { E2E_ADMIN_URL: adminUrl, DATABASE_URL: e2eDbUrl } : { ARENA_PERSISTENCE: "off" }),
     },
   },

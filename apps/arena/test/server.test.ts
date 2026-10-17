@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import { ModelRegistry } from "@arena/ai";
-import { LIVE_CONFIRMATION_PHRASE, ServerMessageSchema, type ServerMessage, type SpectatorView } from "@arena/protocol";
+import { LIVE_CONFIRMATION_PHRASE, ServerMessageSchema, type SequencedMessage, type ServerMessage, type SpectatorView } from "@arena/protocol";
 import { ArenaServer } from "../src/server/ArenaServer";
 
 /*
@@ -84,7 +84,7 @@ class Spectator {
   }
 
   get lastSeq(): number | null {
-    const sequenced = this.messages.filter((m) => m.type !== "hello") as Exclude<ServerMessage, { type: "hello" }>[];
+    const sequenced = this.messages.filter((m) => "seq" in m) as SequencedMessage[];
     return sequenced.at(-1)?.seq ?? null;
   }
 
@@ -205,7 +205,7 @@ describe("arena server: spectator channel", () => {
     expect(h.server.hub.rejected).toBe(0);
 
     // 2. Sequence numbers are consecutive from the snapshot on: nothing skipped or repeated.
-    const sequenced = spectator.messages.filter((m) => m.type !== "hello") as Exclude<ServerMessage, { type: "hello" }>[];
+    const sequenced = spectator.messages.filter((m) => "seq" in m) as SequencedMessage[];
     for (let i = 1; i < sequenced.length; i++) expect(sequenced[i]!.seq).toBe(sequenced[i - 1]!.seq + 1);
 
     // 3. Every hand exactly once, in order, each started and ended, with one result.
@@ -254,7 +254,7 @@ describe("arena server: spectator channel", () => {
 
     const resumed = await Spectator.connect(h, { epoch: first.epoch, lastSeq });
     await until(() => resumed.messages.length > 35);
-    const replay = resumed.messages.filter((m) => m.type !== "hello") as Exclude<ServerMessage, { type: "hello" }>[];
+    const replay = resumed.messages.filter((m) => "seq" in m) as SequencedMessage[];
     expect(replay[0]!.type).not.toBe("snapshot");
     expect(replay[0]!.seq).toBe(lastSeq + 1);
     for (let i = 1; i < replay.length; i++) expect(replay[i]!.seq).toBe(replay[i - 1]!.seq + 1);

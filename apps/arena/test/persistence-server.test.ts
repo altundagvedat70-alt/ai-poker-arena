@@ -141,12 +141,15 @@ describe.skipIf(!available)("persistence and recovery (Postgres)", () => {
       ARENA_PACE_THINK_MS: "0",
       ARENA_PACE_INTERHAND_MS: "50",
       ARENA_PRACTICE_LATENCY_MS: "120",
+      ARENA_LEASE_TTL_MS: "1500",
+      ARENA_TABLE_KEY: `restart-${port}`,
     };
     const startServer = async (): Promise<ChildProcess> => {
       const child = spawn(process.execPath, ["--import", "tsx", "apps/arena/src/server/main.ts"], { cwd: ROOT, env, stdio: "ignore" });
       await until(async () => {
         try {
-          return (await fetch(`http://127.0.0.1:${port}/api/health`)).ok;
+          const h = (await (await fetch(`http://127.0.0.1:${port}/api/health`)).json()) as { ownership?: { role: string } };
+          return h.ownership?.role === "owner";
         } catch {
           return false;
         }

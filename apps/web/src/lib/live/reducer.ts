@@ -132,6 +132,10 @@ export function reduce(state: ArenaState, action: Action): ArenaState {
     }
     case "hand_result":
       return { ...state, hands: [...state.hands, m.result].slice(-MAX_HANDS) };
+    case "you":
+    case "command_result":
+    case "session_ended":
+      return state; // player state lives with the player panel, not the spectator log
     case "event": {
       // Only the last event of a server transition carries the view; earlier ones keep the previous view.
       const view = m.view ?? state.view;

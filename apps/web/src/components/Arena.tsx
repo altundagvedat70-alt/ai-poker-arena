@@ -8,6 +8,7 @@ import { initialState, reduce } from "@/lib/live/reducer";
 import { ArenaSocket } from "@/lib/live/socket";
 import { Rail } from "./Rail";
 import { Starfield } from "./Starfield";
+import { ActionBar, PlayerPanel, SeatDialog, SignInDialog, playerApi, type You } from "./Player";
 import { Table, type DisplayedAction, type Playing } from "./Table";
 
 /*
@@ -41,6 +42,13 @@ export function Arena({ wsUrl }: { wsUrl: string }) {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const socketRef = useRef<ArenaSocket | null>(null);
+  // Human player (M4): identity, private seat state, and pending commands.
+  const [auth, setAuth] = useState<{ signedIn: boolean; displayName?: string } | null>(null);
+  const authRef = useRef(false);
+  const [you, setYou] = useState<You | null>(null);
+  const [signInOpen, setSignInOpen] = useState(false);
+  const [seatOpen, setSeatOpen] = useState(false);
+  const [actionPending, setActionPending] = useState<string | null>(null);
   const queueRef = useRef<AnimationQueue | null>(null);
   const playId = useRef(0);
   const tableRef = useRef<HTMLDivElement>(null);
@@ -95,7 +103,26 @@ export function Arena({ wsUrl }: { wsUrl: string }) {
     queueRef.current = queue;
     const socket = new ArenaSocket(wsUrl, {
       onConnection: (connection) => dispatch({ type: "connection", connection }),
+      // Signed in: authenticate each connection with a fresh single-use ticket.
+      ticket: () => (authRef.current ? playerApi.ticket() : Promise.resolve(null)),
       onMessage: (message) => {
+        if (message.type === "you") {
+          setYou(message);
+          setActionPending((p) => (p && message.turn?.turnId === p ? p : null));
+          return;
+        }
+        if (message.type === "command_result") {
+          if (message.command === "act") setActionPending(null);
+          if (!message.ok && message.error && message.command !== "auth") setNotice({ text: message.error, tone: "error" });
+          return;
+        }
+        if (message.type === "session_ended") {
+          authRef.current = false;
+          setAuth({ signedIn: false });
+          setYou(null);
+          setNotice({ text: `Signed out: ${message.reason}.`, tone: "info" });
+          return;
+        }
         dispatch({ type: "message", message, now: Date.now() });
         if (message.type === "snapshot") {
           runIdRef.current = message.run?.runId ?? null;
@@ -130,6 +157,26 @@ export function Arena({ wsUrl }: { wsUrl: string }) {
       queue.dispose();
     };
   }, [wsUrl]);
+
+  useEffect(() => {
+    playerApi
+      .me()
+      .then((me) => {
+        authRef.current = me.signedIn;
+        setAuth(me);
+        if (me.signedIn) socketRef.current?.reconnect();
+      })
+      .catch(() => setAuth({ signedIn: false }));
+  }, []);
+
+  const send = useCallback((command: Parameters<ArenaSocket["send"]>[0]) => socketRef.current?.send(command) ?? false, []);
+  const signOut = useCallback(async () => {
+    await playerApi.signOut();
+    authRef.current = false;
+    setAuth({ signedIn: false });
+    setYou(null);
+    socketRef.current?.reconnect();
+  }, []);
 
   const run = state.run;
   const roster = run?.roster ?? [];
@@ -202,6 +249,21 @@ export function Arena({ wsUrl }: { wsUrl: string }) {
           </span>
         </div>
 
+        <div className="account" data-testid="account">
+          {auth?.signedIn ? (
+            <>
+              <span className="account__name">Playing as {auth.displayName}</span>
+              <button className="btn btn--ghost btn--icon" onClick={() => void signOut()} data-testid="signout">
+                Sign out
+              </button>
+            </>
+          ) : (
+            <button className="btn btn--ghost" onClick={() => setSignInOpen(true)} data-testid="signin">
+              Sign in to play
+            </button>
+          )}
+        </div>
+
         <nav className="controls" aria-label="Game controls">
           <button className="btn btn--primary" onClick={() => setDialogOpen(true)} disabled={active || busy} data-testid="start">
             Start AI Game
@@ -247,10 +309,16 @@ export function Arena({ wsUrl }: { wsUrl: string }) {
             lastResult={lastResult}
             telemetry={state.telemetry}
             actions={actions}
+            mySeat={you?.seat ?? null}
+            myCards={you?.view && you.view.handId && you.view.handId === displayed?.handId ? you.view.you.holeCards : null}
             serverOffsetMs={state.serverOffsetMs}
             idleMessage={idleMessage}
             reducedMotion={reducedMotion}
           />
+          {you && you.view?.you.legal && you.turn && (
+            <ActionBar key={you.turn.turnId} you={you} send={send} pending={actionPending === you.turn.turnId} onSent={() => setActionPending(you.turn!.turnId)} />
+          )}
+          {you && <PlayerPanel you={you} send={send} connected={state.connection === "live"} />}
           <div className="specbar">
             <div className="specbar__stats">
               <Stat label="Hand" value={displayed ? `#${displayed.handNo}` : "—"} testId="stat-hand" />
@@ -262,11 +330,25 @@ export function Arena({ wsUrl }: { wsUrl: string }) {
               <Stat label="Chips" value={status ? (status.chips.allBalanced ? "balanced" : "IMBALANCE") : "—"} warn={Boolean(status && !status.chips.allBalanced)} />
             </div>
             <div className="seat-cta">
-              <button className="btn btn--seat" disabled aria-disabled="true" aria-describedby="seat-note" data-testid="take-seat">
+              <button
+                className="btn btn--seat"
+                disabled={!active || Boolean(auth?.signedIn && you && !you.canSeat)}
+                aria-describedby="seat-note"
+                onClick={() => (auth?.signedIn ? setSeatOpen(true) : setSignInOpen(true))}
+                data-testid="take-seat"
+              >
                 Take a Seat
               </button>
               <span id="seat-note" className="seat-cta__note">
-                Human play opens in M4
+                {!active
+                  ? "Seats open while a game runs"
+                  : !auth?.signedIn
+                    ? "Sign in to play against the models"
+                    : you && (you.seat !== null || you.pendingSeat !== null)
+                      ? "You have a seat"
+                      : you && !you.canSeat
+                        ? "The human seat is taken"
+                        : "Replace a model from the next hand"}
               </span>
             </div>
           </div>
@@ -278,6 +360,18 @@ export function Arena({ wsUrl }: { wsUrl: string }) {
         {announce}
       </div>
 
+      {signInOpen && (
+        <SignInDialog
+          onClose={() => setSignInOpen(false)}
+          onSignedIn={(name) => {
+            setSignInOpen(false);
+            authRef.current = true;
+            setAuth({ signedIn: true, displayName: name });
+            socketRef.current?.reconnect(); // re-open the connection authenticated
+          }}
+        />
+      )}
+      {seatOpen && <SeatDialog view={displayed} roster={roster} send={send} onClose={() => setSeatOpen(false)} />}
       {dialogOpen && (
         <StartDialog
           onClose={() => setDialogOpen(false)}

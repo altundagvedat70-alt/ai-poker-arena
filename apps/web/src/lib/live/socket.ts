@@ -1,4 +1,4 @@
-import { ServerMessageSchema, type ServerMessage } from "@arena/protocol";
+import { ServerMessageSchema, type ClientMessage, type ServerMessage } from "@arena/protocol";
 import type { Connection } from "./reducer";
 
 /*
@@ -14,6 +14,12 @@ import type { Connection } from "./reducer";
 export interface SocketHandlers {
   onMessage(message: ServerMessage): void;
   onConnection(connection: Connection): void;
+  /**
+   * Player sign-in (optional): returns a fresh single-use ticket from this
+   * app's server, or null to watch anonymously. Called on every connection,
+   * so a reconnect re-authenticates.
+   */
+  ticket?: () => Promise<string | null>;
 }
 
 /** Minimal WebSocket surface, so tests can supply a fake. */
@@ -58,6 +64,21 @@ export class ArenaSocket {
     this.handlers.onConnection("offline");
   }
 
+  /** Send a player command on the open connection. Returns false when not connected. */
+  send(command: ClientMessage): boolean {
+    if (!this.socket || this.socket.readyState !== 1) return false;
+    this.socket.send(JSON.stringify(command));
+    return true;
+  }
+
+  /** Drop and re-open the connection (after signing in or out, to re-authenticate). */
+  reconnect(): void {
+    const old = this.socket;
+    this.socket = null;
+    old?.close();
+    if (!this.stopped) this.connect();
+  }
+
   /** Reconnect now if disconnected (Watch Live); otherwise no-op. */
   reconnectNow(): void {
     if (this.stopped) {
@@ -84,10 +105,31 @@ export class ArenaSocket {
     socket.onopen = () => {
       this.attempts = 0;
       this.resyncing = false;
-      socket.send(JSON.stringify({ type: "resume", epoch: this.epoch, lastSeq: this.lastSeq }));
+      const resume = () => socket.send(JSON.stringify({ type: "resume", epoch: this.epoch, lastSeq: this.lastSeq }));
+      if (!this.handlers.ticket) return resume();
+      // Authenticate first (when signed in), then resume the spectator stream.
+      this.handlers
+        .ticket()
+        .catch(() => null)
+        .then((ticket) => {
+          if (this.socket !== socket || socket.readyState !== 1) return;
+          if (ticket) socket.send(JSON.stringify({ type: "auth", ticket }));
+          resume();
+        });
     };
     socket.onmessage = (ev) => this.receive(ev.data);
-    socket.onerror = () => undefined;
+    // Some WebSocket implementations (Node's) fire only `error`, never `close`, when a
+    // connection is refused: treat an error before the socket opens as a failed attempt.
+    socket.onerror = () => {
+      if (this.socket !== socket || socket.readyState === 1) return;
+      this.socket = null;
+      try {
+        socket.close();
+      } catch {
+        // already closed
+      }
+      if (!this.stopped) this.scheduleReconnect();
+    };
     socket.onclose = () => {
       if (this.socket !== socket) return;
       this.socket = null;
@@ -117,6 +159,11 @@ export class ArenaSocket {
       message = parsed.data;
     } catch {
       this.stats.invalid++;
+      return;
+    }
+    if (message.type === "you" || message.type === "command_result" || message.type === "session_ended") {
+      // Private to this connection, outside the sequenced stream.
+      this.handlers.onMessage(message);
       return;
     }
     if (message.type === "hello") {

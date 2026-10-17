@@ -8,6 +8,7 @@ import {
   LIVE_CONFIRMATION_PHRASE,
   LiveStatusSchema,
   RunInfoSchema,
+  ServerMessageSchema,
   SpectatorViewSchema,
   StartRequestSchema,
   type Quote,
@@ -16,6 +17,10 @@ import {
 import { LIMITS, runEstimate } from "../runs/shared";
 import { ArenaSession } from "./ArenaSession";
 import { handDetail, listHands } from "./history";
+import type { TableLease } from "./ownership";
+import { PlayerAuth, validDisplayName, type PlayerIdentity } from "./players";
+import { projectForSeat } from "@arena/projector";
+import type { ActionIntent, ClientMessage, ServerMessage } from "@arena/protocol";
 import { SpectatorHub } from "./SpectatorHub";
 
 /*
@@ -54,11 +59,20 @@ export interface ArenaServerOptions {
   db?: ArenaDb;
   /** What crash recovery did at startup, for /api/health. */
   recovery?: { voidedHands: number; closedSessions: number } | null;
+  /** Table ownership (M4): only the lease owner runs games; others stand by. */
+  lease?: TableLease;
+  /** Human seats (M4). */
+  humans?: { maxHumans: number; actionMs: number; disconnectGraceMs: number; sessionTtlMs?: number };
 }
+
+const MAX_HUMANS = 1;
 
 const QUOTE_TTL_MS = 5 * 60_000;
 const MAX_BODY = 4_096;
 const CLIENT_MSGS_PER_SECOND = 20;
+const RATE_BURST = 40;
+/** Refused messages (net of accepted ones) before a connection is closed as abusive. */
+const RATE_ABUSE = 200;
 
 export class ArenaServer {
   readonly hub: SpectatorHub;
@@ -69,8 +83,14 @@ export class ArenaServer {
   private heartbeat: ReturnType<typeof setInterval> | null = null;
   /** Sessions started, by mode (tests assert nothing billable starts unasked). */
   readonly started = { practice: 0, live: 0 };
+  readonly players: PlayerAuth;
+  /** Authenticated player connections. */
+  private readonly playerSockets = new Map<WebSocket, PlayerIdentity>();
+  /** Recently applied action ids per user, so a resent action is not applied twice. */
+  private readonly recentActions = new Map<string, Map<string, { ok: boolean; error: string | null }>>();
 
   constructor(private readonly o: ArenaServerOptions) {
+    this.players = new PlayerAuth(o.db, o.humans?.sessionTtlMs);
     this.hub = new SpectatorHub({
       run: () => this.session?.runInfo ?? null,
       view: () => this.session?.spectatorView() ?? null,
@@ -139,36 +159,197 @@ export class ArenaServer {
       if (!greeted && ws.readyState === ws.OPEN) this.hub.sendSnapshot(ws);
       greeted = true;
     }, 1_500);
-    let windowStart = Date.now();
-    let count = 0;
+    // Token bucket: bursts up to RATE_BURST, refilled at CLIENT_MSGS_PER_SECOND. Excess messages
+    // are refused (a seated player is not disconnected for a burst); sustained abuse closes the socket.
+    let tokens = RATE_BURST;
+    let refilledAt = Date.now();
+    let refused = 0;
     ws.on("message", (data) => {
       const now = Date.now();
-      if (now - windowStart > 1_000) {
-        windowStart = now;
-        count = 0;
-      }
-      if (++count > CLIENT_MSGS_PER_SECOND) {
-        ws.close(1008, "rate limit");
+      tokens = Math.min(RATE_BURST, tokens + ((now - refilledAt) / 1000) * CLIENT_MSGS_PER_SECOND);
+      refilledAt = now;
+      if (tokens < 1) {
+        if (++refused > RATE_ABUSE) {
+          ws.close(1008, "rate limit");
+          return;
+        }
+        this.direct(ws, { type: "command_result", command: "rate_limited", ok: false, error: "too many messages; slow down", actionId: null });
         return;
       }
+      tokens -= 1;
+      refused = Math.max(0, refused - 1);
       let parsed;
       try {
         parsed = ClientMessageSchema.safeParse(JSON.parse(String(data)));
       } catch {
         return;
       }
-      if (!parsed.success) return;
-      if (parsed.data.type === "resume") {
+      if (!parsed.success) {
+        this.direct(ws, { type: "command_result", command: "unknown", ok: false, error: "malformed message", actionId: null });
+        return;
+      }
+      const msg = parsed.data;
+      if (msg.type === "resume") {
         greeted = true;
         clearTimeout(fallback);
-        this.hub.resume(ws, parsed.data.epoch, parsed.data.lastSeq);
+        this.hub.resume(ws, msg.epoch, msg.lastSeq);
+        return;
       }
+      if (msg.type === "ping") return;
+      if (msg.type === "auth") {
+        const identity = this.players.consumeTicket(msg.ticket);
+        if (!identity) {
+          this.direct(ws, { type: "command_result", command: "auth", ok: false, error: "invalid or expired ticket", actionId: null });
+          return;
+        }
+        this.playerSockets.set(ws, identity);
+        this.session?.actor.setConnected(identity.userId, true);
+        this.direct(ws, { type: "command_result", command: "auth", ok: true, error: null, actionId: null });
+        this.pushYou(identity.userId);
+        return;
+      }
+      this.playerCommand(ws, msg);
     });
-    ws.on("close", () => {
+    const gone = () => {
       clearTimeout(fallback);
       this.hub.detach(ws);
-    });
-    ws.on("error", () => this.hub.detach(ws));
+      const identity = this.playerSockets.get(ws);
+      if (!identity) return;
+      this.playerSockets.delete(ws);
+      // Disconnected only when this user has no other open connection (another tab).
+      if (![...this.playerSockets.values()].some((p) => p.userId === identity.userId)) this.session?.actor.setConnected(identity.userId, false);
+    };
+    ws.on("close", gone);
+    ws.on("error", gone);
+  }
+
+  /* ── Players (M4) ─────────────────────────────────────────────────────── */
+
+  private direct(ws: WebSocket, message: ServerMessage): void {
+    const parsed = ServerMessageSchema.safeParse(message);
+    if (!parsed.success) {
+      console.error(`player message rejected by schema (${message.type})`);
+      return;
+    }
+    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(parsed.data));
+  }
+
+  /** Send each connected player their private seat state. */
+  private pushAllPlayers(): void {
+    for (const userId of new Set([...this.playerSockets.values()].map((p) => p.userId))) this.pushYou(userId);
+  }
+
+  private pushYou(userId: string): void {
+    const sockets = [...this.playerSockets].filter(([, p]) => p.userId === userId);
+    if (sockets.length === 0) return;
+    const identity = sockets[0]![1];
+    const s = this.session && !this.session.finished ? this.session : null;
+    const actor = s?.actor ?? null;
+    const info = actor ? actor.humanSeatInfo(userId) : null;
+    const seat = info?.seat ?? null;
+    const turn = actor?.openTurn && seat !== null && actor.openTurn.seat === seat ? actor.openTurn : null;
+    const message: ServerMessage = {
+      type: "you",
+      displayName: identity.displayName,
+      seat,
+      pendingSeat: info?.pendingSeat ?? null,
+      seatPhase: info?.phase ?? null,
+      leaving: info?.leave ?? null,
+      sitOutNext: info?.sitOutRequested ?? false,
+      canSeat: Boolean(s && actor && actor.humanCount < (this.o.humans?.maxHumans ?? MAX_HUMANS) && seat === null && info?.pendingSeat === null),
+      // Their own seat only: hole cards and legal actions of no one else.
+      view: actor && seat !== null && info?.phase !== "reserved" ? projectForSeat(actor.projectionSource(), seat) : null,
+      turn: turn ? { turnId: turn.turnId, deadlineAt: turn.deadlineAt, serverNow: Date.now() } : null,
+    };
+    for (const [ws] of sockets) this.direct(ws, message);
+  }
+
+  private playerCommand(ws: WebSocket, msg: Exclude<ClientMessage, { type: "resume" | "ping" | "auth" }>): void {
+    const identity = this.playerSockets.get(ws);
+    const reply = (ok: boolean, error: string | null, actionId: string | null = null) =>
+      this.direct(ws, { type: "command_result", command: msg.type, ok, error, actionId });
+    if (!identity) return reply(false, "sign in to play");
+    if (identity.expiresAt <= Date.now()) {
+      this.direct(ws, { type: "session_ended", reason: "session expired" });
+      ws.close(4401, "session expired");
+      return;
+    }
+    const s = this.session && !this.session.finished ? this.session : null;
+    if (!s) return reply(false, "no game is running");
+    const actor = s.actor;
+    const userId = identity.userId;
+    let result: { ok: boolean; error: string | null };
+    switch (msg.type) {
+      case "take_seat": {
+        if (actor.humanCount >= (this.o.humans?.maxHumans ?? MAX_HUMANS) && actor.seatOfUser(userId) === null && actor.pendingSeatOfUser(userId) === null) {
+          result = { ok: false, error: "the human seat is taken (one human player at a time)" };
+          break;
+        }
+        const r = actor.requestSeat(msg.seat, { kind: "human", userId, displayName: identity.displayName });
+        result = r.ok ? { ok: true, error: null } : { ok: false, error: r.reason };
+        break;
+      }
+      case "cancel_seat": {
+        const r = actor.cancelSeatRequest(userId);
+        result = r.ok ? { ok: true, error: null } : { ok: false, error: r.reason };
+        break;
+      }
+      case "act": {
+        const seen = this.recentActions.get(userId) ?? new Map<string, { ok: boolean; error: string | null }>();
+        this.recentActions.set(userId, seen);
+        const previous = seen.get(msg.actionId);
+        if (previous) {
+          // The same action resent (a retry after a reconnect): answer, do not apply twice.
+          reply(previous.ok, previous.error, msg.actionId);
+          return;
+        }
+        const seat = actor.seatOfUser(userId);
+        if (seat === null) {
+          result = { ok: false, error: "not seated" };
+        } else {
+          const intent: ActionIntent = msg.intent;
+          const r = actor.submitAction(seat, intent, { source: "human", turnId: msg.turnId });
+          result = r.ok ? { ok: true, error: null } : { ok: false, error: r.message };
+        }
+        seen.set(msg.actionId, result);
+        if (seen.size > 200) seen.delete(seen.keys().next().value!);
+        reply(result.ok, result.error, msg.actionId);
+        this.pushYou(userId);
+        return;
+      }
+      case "leave": {
+        const seat = actor.seatOfUser(userId);
+        if (seat === null) {
+          const r = actor.cancelSeatRequest(userId);
+          result = r.ok ? { ok: true, error: null } : { ok: false, error: "not seated" };
+          break;
+        }
+        const r = actor.leave(seat, msg.mode);
+        result = r.ok ? { ok: true, error: null } : { ok: false, error: r.reason };
+        break;
+      }
+      case "sit_out": {
+        const r = actor.requestSitOut(userId, msg.next);
+        result = r.ok ? { ok: true, error: null } : { ok: false, error: r.reason };
+        break;
+      }
+      case "sit_in": {
+        actor.sitIn(userId);
+        result = { ok: true, error: null };
+        break;
+      }
+    }
+    reply(result.ok, result.error);
+    this.pushYou(userId);
+  }
+
+  /** Close every connection of a revoked session. */
+  private endSession(sessionId: string, reason: string): void {
+    for (const [ws, p] of this.playerSockets) {
+      if (p.sessionId !== sessionId) continue;
+      this.direct(ws, { type: "session_ended", reason });
+      ws.close(4401, reason);
+    }
   }
 
   private async route(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -180,6 +361,7 @@ export class ArenaServer {
         epoch: this.hub.epoch,
         connections: this.hub.connections,
         persistence: this.o.db ? { enabled: true, recovery: this.o.recovery ?? null, run: this.session?.persistence ?? null } : { enabled: false },
+        ownership: this.o.lease ? this.o.lease.state : null,
       });
     // Saved hands (public): completed hands only, public events only.
     if (req.method === "GET" && path === "/api/hands") {
@@ -207,8 +389,36 @@ export class ArenaServer {
         seq: this.hub.lastSeq,
       });
     }
-    if (!path.startsWith("/api/quote") && !path.startsWith("/api/control/")) return this.json(res, 404, { error: "not found" });
+    if (!path.startsWith("/api/quote") && !path.startsWith("/api/control/") && !path.startsWith("/api/internal/")) return this.json(res, 404, { error: "not found" });
     if (!this.authorized(req)) return this.json(res, 403, { error: "operator token required" });
+
+    // Player identity, for the web server only (it holds the token; browsers never reach these).
+    if (req.method === "POST" && path.startsWith("/api/internal/")) {
+      const body = (await readJson(req)) as { displayName?: unknown; token?: unknown } | null;
+      switch (path) {
+        case "/api/internal/players": {
+          const name = validDisplayName(body?.displayName);
+          if (!name) return this.json(res, 400, { error: "display name: 2 to 24 letters, digits, spaces, . _ ' -" });
+          const { token, identity } = await this.players.createGuest(name);
+          return this.json(res, 200, { token, displayName: identity.displayName, expiresAt: identity.expiresAt });
+        }
+        case "/api/internal/me": {
+          const identity = await this.players.resolve(body?.token);
+          return identity ? this.json(res, 200, { displayName: identity.displayName, expiresAt: identity.expiresAt }) : this.json(res, 401, { error: "not signed in" });
+        }
+        case "/api/internal/ticket": {
+          const ticket = await this.players.issueTicket(body?.token);
+          return ticket ? this.json(res, 200, { ticket }) : this.json(res, 401, { error: "not signed in" });
+        }
+        case "/api/internal/revoke": {
+          const sessionId = await this.players.revoke(body?.token);
+          if (sessionId) this.endSession(sessionId, "signed out");
+          return this.json(res, 200, { revoked: sessionId !== null });
+        }
+        default:
+          return this.json(res, 404, { error: "not found" });
+      }
+    }
 
     if (req.method === "GET" && path === "/api/quote") {
       const hands = Number(url.searchParams.get("hands"));
@@ -258,7 +468,19 @@ export class ArenaServer {
     };
   }
 
+  /** Recovery report after (re)acquiring ownership. */
+  setRecovery(recovery: { voidedHands: number; closedSessions: number }): void {
+    this.o.recovery = recovery;
+  }
+
+  /** The lease was lost (another server owns the table now): stop at once, write nothing more. */
+  ownershipLost(): void {
+    const s = this.session;
+    if (s && !s.finished) void s.halt("ownership lost: another arena server owns this table");
+  }
+
   private async start(res: ServerResponse, request: StartRequest): Promise<void> {
+    if (this.o.lease && !this.o.lease.isOwner) return this.json(res, 409, { error: "this arena server is on standby: another server owns the table" });
     if (this.session && !this.session.finished) return this.json(res, 409, { error: "a run is already active; stop it first" });
     let apiKey: string | undefined;
     let maxUsd: number;
@@ -292,18 +514,25 @@ export class ArenaServer {
         interHandMs: pacing.interHandMs,
         practiceLatencyMs: pacing.practiceLatencyMs,
         ...(this.o.db ? { db: this.o.db } : {}),
+        ...(this.o.lease ? { lease: this.o.lease } : {}),
+        ...(this.o.humans ? { humanActionMs: this.o.humans.actionMs, disconnectGraceMs: this.o.humans.disconnectGraceMs } : {}),
       },
       {
         event: (env, view) => this.hub.publish({ type: "event", runId, event: env.event as never, view }),
         decision: (decision) => this.hub.publish({ type: "decision", runId, decision }),
         status: (status) => this.hub.publish({ type: "status", runId, status }),
-        run: (run) => this.hub.publish({ type: "run", run }),
+        run: (run) => {
+          this.hub.publish({ type: "run", run });
+          this.pushAllPlayers();
+        },
         handResult: (result) => this.hub.publish({ type: "hand_result", runId, result }),
+        transition: () => this.pushAllPlayers(),
       },
     );
     this.session = session;
     this.started[request.mode]++;
     session.start();
+    this.pushAllPlayers();
     this.json(res, 200, { run: session.runInfo });
   }
 

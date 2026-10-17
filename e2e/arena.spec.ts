@@ -145,9 +145,9 @@ test("loading or watching never starts a game, and the UI cannot start paid infe
   expect(controlCalls).toEqual([]);
   expect((await arenaState(page)).run).toBeNull();
 
-  // Human play is visible but unavailable until M4.
+  // Take a Seat exists but opens only while a game runs.
   await expect(page.getByTestId("take-seat")).toBeDisabled();
-  await expect(page.getByText("Human play opens in M4")).toBeVisible();
+  await expect(page.getByText("Seats open while a game runs")).toBeVisible();
 
   // Live: no start without an estimate, the typed phrase and a configured key.
   await page.getByTestId("start").click();

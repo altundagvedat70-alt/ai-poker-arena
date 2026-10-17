@@ -114,6 +114,18 @@ describe("ArenaSocket", () => {
     h.socket.stop();
   });
 
+  it("retries when a connection attempt errors without ever closing (Node's WebSocket on a refused port)", async () => {
+    const h = harness();
+    h.socket.start();
+    const first = h.sockets[0]!;
+    first.onerror?.({}); // refused: error only, readyState stays CONNECTING
+    await new Promise((r) => setTimeout(r, 700));
+    expect(h.sockets.length).toBe(2);
+    h.sockets[1]!.open();
+    expect(h.sockets[1]!.sent[0]).toMatchObject({ type: "resume" });
+    h.socket.stop();
+  });
+
   it("ignores messages that fail the protocol schema", () => {
     const h = harness();
     h.socket.start();

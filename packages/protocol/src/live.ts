@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { CardSchema, PotSchema, SeatNoSchema, StreetSchema } from "./game";
 import type { ArenaEvent } from "./events";
-import { OccupantSchema, SeatStatusSchema, SpectatorViewSchema, TableStatusSchema } from "./views";
+import { OccupantSchema, SeatStatusSchema, SeatViewSchema, SpectatorViewSchema, TableStatusSchema } from "./views";
 
 /*
  * Live spectator channel (arena server → browser over WebSocket).
@@ -240,15 +240,66 @@ export const ServerMessageSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("status"), seq: z.number().int(), runId: z.string(), status: LiveStatusSchema }).strict(),
   z.object({ type: z.literal("run"), seq: z.number().int(), run: RunInfoSchema }).strict(),
   z.object({ type: z.literal("hand_result"), seq: z.number().int(), runId: z.string(), result: HandResultSchema }).strict(),
+  /**
+   * Private to one authenticated player (never broadcast, no sequence number):
+   * their seat state and, when seated, the seat projection with their own hole
+   * cards and legal actions, plus the open turn when it is theirs.
+   */
+  z
+    .object({
+      type: z.literal("you"),
+      displayName: z.string(),
+      seat: SeatNoSchema.nullable(),
+      pendingSeat: SeatNoSchema.nullable(),
+      seatPhase: z.enum(["empty", "reserved", "seated", "sitting_out"]).nullable(),
+      leaving: z.enum(["now", "after_hand"]).nullable(),
+      sitOutNext: z.boolean(),
+      canSeat: z.boolean(),
+      view: SeatViewSchema.nullable(),
+      turn: z.object({ turnId: z.string(), deadlineAt: z.number(), serverNow: z.number() }).strict().nullable(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("command_result"),
+      command: z.string(),
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      actionId: z.string().nullable(),
+    })
+    .strict(),
+  /** The player session ended (signed out, expired or revoked): the connection closes next. */
+  z.object({ type: z.literal("session_ended"), reason: z.string() }).strict(),
 ]);
 export type ServerMessage = z.infer<typeof ServerMessageSchema>;
-/** Messages that carry a sequence number (everything but hello). */
-export type SequencedMessage = Exclude<ServerMessage, { type: "hello" }>;
+/** Messages that carry a sequence number (the spectator stream). */
+export type SequencedMessage = Exclude<ServerMessage, { type: "hello" | "you" | "command_result" | "session_ended" }>;
+/** Messages for one connection only, outside the sequenced stream. */
+export type DirectMessage = Extract<ServerMessage, { type: "hello" | "you" | "command_result" | "session_ended" }>;
+
+/** What a player may ask to do (only on an authenticated connection). */
+export const PlayerIntentSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("fold") }).strict(),
+  z.object({ kind: z.literal("check") }).strict(),
+  z.object({ kind: z.literal("call") }).strict(),
+  z.object({ kind: z.literal("bet"), amount: z.number().int().positive().max(1_000_000_000) }).strict(),
+  z.object({ kind: z.literal("raise"), amount: z.number().int().positive().max(1_000_000_000) }).strict(),
+  z.object({ kind: z.literal("all_in") }).strict(),
+]);
 
 export const ClientMessageSchema = z.discriminatedUnion("type", [
   /** Resume after `lastSeq` of `epoch`; anything unknown gets a fresh snapshot. */
   z.object({ type: z.literal("resume"), epoch: z.string().nullable(), lastSeq: z.number().int().nullable() }).strict(),
   z.object({ type: z.literal("ping") }).strict(),
+  /** Bind this connection to a player session: a single-use ticket from the web server (never the cookie). */
+  z.object({ type: z.literal("auth"), ticket: z.string().min(16).max(200) }).strict(),
+  z.object({ type: z.literal("take_seat"), seat: SeatNoSchema }).strict(),
+  z.object({ type: z.literal("cancel_seat") }).strict(),
+  /** `actionId` makes a resent action idempotent; `turnId` must be the open turn. */
+  z.object({ type: z.literal("act"), turnId: z.string().max(200), actionId: z.string().min(8).max(64), intent: PlayerIntentSchema }).strict(),
+  z.object({ type: z.literal("leave"), mode: z.enum(["now", "after_hand"]) }).strict(),
+  z.object({ type: z.literal("sit_out"), next: z.boolean() }).strict(),
+  z.object({ type: z.literal("sit_in") }).strict(),
 ]);
 export type ClientMessage = z.infer<typeof ClientMessageSchema>;
 

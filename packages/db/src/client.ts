@@ -14,7 +14,14 @@ export interface DbHandle {
 }
 
 export function connect(url: string): DbHandle {
-  const pool = new pg.Pool({ connectionString: url, max: 10 });
+  // A process that freezes inside a transaction (paused, swapped out, partitioned) must not hold
+  // its locks forever: Postgres aborts such a transaction after 5 s, and no statement waits more
+  // than 5 s for a lock. This keeps table-ownership failover from stalling behind a hung owner.
+  const pool = new pg.Pool({
+    connectionString: url,
+    max: 10,
+    options: "-c idle_in_transaction_session_timeout=5000 -c lock_timeout=5000",
+  });
   const db = drizzle(pool, { schema });
   return { db, pool, close: () => pool.end() };
 }

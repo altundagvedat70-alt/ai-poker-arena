@@ -1,7 +1,16 @@
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { schema, type ArenaDb } from "@arena/db";
 
-const { handParticipants, hands, seatSessions } = schema;
+const { arenaTables, handParticipants, hands, seatSessions } = schema;
+
+export interface RecoveryScope {
+  /** Only tables run under this ownership key (M4): never another server's tables. */
+  ownerKey: string;
+  /** Also recover tables recorded before ownership keys existed (owner_key is null). */
+  includeUnkeyed: boolean;
+  /** Fencing: throws inside the transaction unless this server holds the key's lease. */
+  guard?: (tx: Parameters<Parameters<ArenaDb["transaction"]>[0]>[0]) => Promise<void>;
+}
 
 export interface RecoveryReport {
   voidedHands: string[];
@@ -19,12 +28,18 @@ export interface RecoveryReport {
  * Tables then start fresh from their configured occupants. Human wallets are
  * credited from `closedSessions` once wallets exist (M4).
  */
-export async function recoverAfterRestart(db: ArenaDb, reason = "arena restarted mid-hand"): Promise<RecoveryReport> {
+export async function recoverAfterRestart(db: ArenaDb, reason = "arena restarted mid-hand", scope?: RecoveryScope): Promise<RecoveryReport> {
   return db.transaction(async (tx) => {
+    if (scope?.guard) await scope.guard(tx);
+    // Without a scope (single-arena deployments, M1 tests) every table is ours.
+    const owned = scope
+      ? or(eq(arenaTables.ownerKey, scope.ownerKey), scope.includeUnkeyed ? isNull(arenaTables.ownerKey) : sql`false`)
+      : sql`true`;
+    const ownedTables = tx.select({ id: arenaTables.id }).from(arenaTables).where(owned);
     const voided = await tx
       .update(hands)
       .set({ status: "voided", voidReason: reason, endedAt: sql`now()` })
-      .where(eq(hands.status, "in_progress"))
+      .where(and(eq(hands.status, "in_progress"), inArray(hands.tableId, ownedTables)))
       .returning({ id: hands.id });
 
     const open = await tx
@@ -35,7 +50,7 @@ export async function recoverAfterRestart(db: ArenaDb, reason = "arena restarted
         buyInTotal: seatSessions.buyInTotal,
       })
       .from(seatSessions)
-      .where(isNull(seatSessions.endedAt));
+      .where(and(isNull(seatSessions.endedAt), inArray(seatSessions.tableId, ownedTables)));
 
     const closedSessions: RecoveryReport["closedSessions"] = [];
     if (open.length > 0) {

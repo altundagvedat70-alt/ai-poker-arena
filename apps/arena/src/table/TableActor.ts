@@ -36,7 +36,7 @@ import type {
   TurnNotice,
 } from "./types";
 
-type SeatPhase = "empty" | "reserved" | "seated" | "sitting_out";
+export type SeatPhase = "empty" | "reserved" | "seated" | "sitting_out";
 
 interface SeatRuntime {
   seat: SeatNo;
@@ -57,6 +57,8 @@ interface SeatRuntime {
   claimable: boolean;
   /** Policy: AI to seat here whenever the seat falls empty. */
   refill: OccupantSpec | null;
+  /** A seated human asked to sit out from the next hand (M4). */
+  sitOutRequested: boolean;
 }
 
 interface OpenTurn {
@@ -133,6 +135,7 @@ export class TableActor {
       pendingSwap: null,
       claimable: false,
       refill: null,
+      sitOutRequested: false,
     }));
   }
 
@@ -199,6 +202,9 @@ export class TableActor {
     if (!rt) return { ok: false, reason: "No such seat" };
     if (occupant.kind === "human" && this.seatOfUser(occupant.userId) !== null) {
       return { ok: false, reason: "Already seated at this table" };
+    }
+    if (occupant.kind === "human" && this.pendingSeatOfUser(occupant.userId) !== null) {
+      return { ok: false, reason: "Already waiting for a seat at this table" };
     }
     const claimingAi = rt.phase === "seated" && rt.occupant?.kind === "ai" && rt.claimable && occupant.kind === "human";
     if (rt.phase !== "empty" && !claimingAi) return { ok: false, reason: "Seat is taken" };
@@ -270,6 +276,66 @@ export class TableActor {
       rt.disconnectedAt = connected ? null : (this.disconnectedSince.get(userId) ?? now);
       this.emitSeat(rt);
     });
+  }
+
+  /** The seat a human is waiting to take over from its AI, if any. */
+  pendingSeatOfUser(userId: string): SeatNo | null {
+    const rt = this.seats.find((s) => s.pendingSwap?.kind === "human" && s.pendingSwap.userId === userId);
+    return rt ? rt.seat : null;
+  }
+
+  /** Withdraw a seat claim that has not taken effect yet (the AI keeps the seat). */
+  cancelSeatRequest(userId: string): { ok: true } | { ok: false; reason: string } {
+    const seat = this.pendingSeatOfUser(userId);
+    if (seat === null) return { ok: false, reason: "No pending seat request" };
+    this.mutate(() => {
+      this.seats[seat]!.pendingSwap = null;
+    });
+    return { ok: true };
+  }
+
+  /**
+   * "Sit out next hand": the human keeps the seat and their chips but is not
+   * dealt in from the next hand boundary (the M1 sit-out rules then apply,
+   * including release after the configured hands or time). Calling it again
+   * before the boundary withdraws the request.
+   */
+  requestSitOut(userId: string, sitOut: boolean): { ok: true } | { ok: false; reason: string } {
+    const seat = this.seatOfUser(userId);
+    if (seat === null) return { ok: false, reason: "Not seated" };
+    const rt = this.seats[seat]!;
+    if (rt.phase !== "seated") return { ok: false, reason: "Not playing" };
+    this.mutate(() => {
+      rt.sitOutRequested = sitOut;
+      this.emitSeat(rt);
+    });
+    return { ok: true };
+  }
+
+  /** What a human's seat is doing (for their own client; never broadcast). */
+  humanSeatInfo(userId: string): {
+    seat: SeatNo | null;
+    pendingSeat: SeatNo | null;
+    phase: SeatPhase | null;
+    leave: LeaveMode | null;
+    sitOutRequested: boolean;
+    connected: boolean;
+  } {
+    const seat = this.seatOfUser(userId);
+    const rt = seat === null ? null : this.seats[seat]!;
+    return {
+      seat,
+      pendingSeat: this.pendingSeatOfUser(userId),
+      phase: rt?.phase ?? null,
+      leave: rt?.leave ?? null,
+      sitOutRequested: rt?.sitOutRequested ?? false,
+      connected: rt?.connected ?? true,
+    };
+  }
+
+  /** Humans seated, reserved or waiting to take a seat. */
+  get humanCount(): number {
+    return this.seats.filter((s) => s.occupant?.kind === "human" || s.pendingSwap?.kind === "human").length;
   }
 
   /** "I'm back": a sitting-out human returns at the next hand. */
@@ -598,6 +664,8 @@ export class TableActor {
           } else {
             this.vacate(rt, "busted");
           }
+        } else if (rt.phase === "seated" && rt.occupant?.kind === "human" && rt.sitOutRequested) {
+          this.sitOut(rt);
         } else if (
           rt.phase === "seated" &&
           rt.occupant?.kind === "human" &&
@@ -669,6 +737,7 @@ export class TableActor {
     rt.sitOutHands = 0;
     rt.sitOutSince = this.scheduler.now();
     rt.returnRequested = false;
+    rt.sitOutRequested = false;
     this.emitSeat(rt);
   }
 
@@ -772,6 +841,7 @@ function freshSeat(rt: SeatRuntime): Partial<SeatRuntime> {
     sitOutSince: null,
     returnRequested: false,
     pendingSwap: null,
+    sitOutRequested: false,
     // Policy (claimable, refill) survives a change of occupant.
     claimable: rt.claimable,
     refill: rt.refill,

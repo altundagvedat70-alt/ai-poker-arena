@@ -91,6 +91,8 @@ export const arenaTables = pgTable("arena_tables", {
   name: text("name").notNull(),
   config: jsonb("config").notNull(),
   status: tableStatus("status").notNull().default("active"),
+  /** The ownership key (table_leases.key) of the arena that ran this table; null rows predate M4. */
+  ownerKey: text("owner_key"),
   createdAt: createdAt(),
 });
 
@@ -254,3 +256,32 @@ export const adminCommands = pgTable("admin_commands", {
   appliedAt: timestamp("applied_at", { withTimezone: true }),
   error: text("error"),
 });
+
+/**
+ * One authoritative arena per table key. A server owns a key while its lease
+ * is unexpired; `epoch` increases on every acquisition and fences writes:
+ * a server that lost its lease cannot write (see recording guard).
+ */
+export const tableLeases = pgTable("table_leases", {
+  key: text("key").primaryKey(),
+  ownerId: text("owner_id").notNull(),
+  epoch: integer("epoch").notNull(),
+  acquiredAt: timestamp("acquired_at", { withTimezone: true }).notNull(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+});
+
+/** Human player sessions. Only a SHA-256 hash of the cookie token is stored. */
+export const playerSessions = pgTable(
+  "player_sessions",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id),
+    tokenHash: text("token_hash").notNull(),
+    createdAt: createdAt(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  },
+  (t) => [uniqueIndex("player_sessions_token_idx").on(t.tokenHash), index("player_sessions_user_idx").on(t.userId)],
+);

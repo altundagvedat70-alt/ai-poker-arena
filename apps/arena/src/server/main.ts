@@ -4,6 +4,11 @@ import { ModelRegistry } from "@arena/ai";
 import { connect, runMigrations } from "@arena/db";
 import { recoverAfterRestart } from "../recording/recovery";
 import { ArenaServer } from "./ArenaServer";
+import { TableLease } from "./ownership";
+
+/** The table this server competes to own (one authoritative server per key). */
+const TABLE_KEY = process.env.ARENA_TABLE_KEY ?? "deep-field-1";
+const DEFAULT_TABLE_KEY = "deep-field-1";
 
 /*
  * Arena server entry: `pnpm arena:server` (or `pnpm arena:dev` for server + web).
@@ -26,13 +31,13 @@ const port = Number(process.env.ARENA_PORT ?? 4100);
 // Persistence: DATABASE_URL (from .env) enables recording, crash recovery and saved-hand history.
 let db: ReturnType<typeof connect> | null = null;
 let recovery: { voidedHands: number; closedSessions: number } | null = null;
+let lease: TableLease | null = null;
 if (process.env.DATABASE_URL && process.env.ARENA_PERSISTENCE !== "off") {
   try {
     db = connect(process.env.DATABASE_URL);
     await runMigrations(db.db);
-    const report = await recoverAfterRestart(db.db);
-    recovery = { voidedHands: report.voidedHands.length, closedSessions: report.closedSessions.length };
-    console.log(`persistence: on; recovery voided ${recovery.voidedHands} interrupted hand(s), closed ${recovery.closedSessions} open seat session(s)`);
+    lease = new TableLease(db.db, TABLE_KEY, Number(process.env.ARENA_LEASE_TTL_MS ?? 15_000));
+    console.log(`persistence: on; table key ${TABLE_KEY}; server ${lease.ownerId}`);
   } catch (error) {
     // Never print the URL or driver text (it can carry credentials).
     console.error(`persistence: unavailable (${(error as { code?: string }).code ?? (error as Error).name}); continuing without it`);
@@ -52,7 +57,12 @@ const server = new ArenaServer({
   apiKey: () => (process.env.ARENA_DISABLE_LIVE === "1" ? undefined : process.env.OPENROUTER_API_KEY?.trim() || undefined),
   operatorToken: process.env.ARENA_OPERATOR_TOKEN || undefined,
   allowedOrigins: origins,
-  ...(db ? { db: db.db, recovery } : {}),
+  ...(lease && db ? { db: db.db, recovery, lease } : {}),
+  humans: {
+    maxHumans: 1,
+    actionMs: Number(process.env.ARENA_HUMAN_ACTION_MS ?? 20_000),
+    disconnectGraceMs: Number(process.env.ARENA_DISCONNECT_GRACE_MS ?? 30_000),
+  },
   // Spectator pacing (defaults suit watching; tests speed it up).
   pacing: {
     minThinkDisplayMs: Number(process.env.ARENA_PACE_THINK_MS ?? 900),
@@ -61,6 +71,30 @@ const server = new ArenaServer({
   },
 });
 const { port: bound } = await server.listen(port, "127.0.0.1");
+
+// Ownership: run games only while holding the table's lease. On every acquisition,
+// recover this key's interrupted hands (never another server's).
+if (lease && db) {
+  const handle = db;
+  const owned = lease;
+  await owned.start({
+    onAcquired: async () => {
+      const report = await recoverAfterRestart(handle.db, "arena restarted mid-hand", {
+        ownerKey: TABLE_KEY,
+        includeUnkeyed: TABLE_KEY === DEFAULT_TABLE_KEY,
+        guard: (tx) => owned.guard(tx),
+      });
+      recovery = { voidedHands: report.voidedHands.length, closedSessions: report.closedSessions.length };
+      server.setRecovery(recovery);
+      console.log(`ownership: owner of ${TABLE_KEY} (epoch ${owned.state.epoch}); recovery voided ${recovery.voidedHands} hand(s), closed ${recovery.closedSessions} session(s)`);
+    },
+    onLost: () => {
+      console.error(`ownership: lost ${TABLE_KEY}; stopping the active run`);
+      server.ownershipLost();
+    },
+  });
+  if (!owned.isOwner) console.log(`ownership: standby for ${TABLE_KEY} (another server owns it)`);
+}
 console.log(
   `arena server on http://127.0.0.1:${bound} (spectator socket /live); operator routes ${process.env.ARENA_OPERATOR_TOKEN ? "enabled" : "DISABLED (no ARENA_OPERATOR_TOKEN)"}; live runs ${process.env.ARENA_DISABLE_LIVE === "1" ? "DISABLED" : "need operator confirmation"}; no run started`,
 );
@@ -69,6 +103,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
     void server
       .close()
+      .then(() => lease?.release())
       .then(() => db?.close())
       .then(() => process.exit(0));
   });

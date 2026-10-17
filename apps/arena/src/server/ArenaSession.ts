@@ -7,6 +7,7 @@ import type { ArenaDb } from "@arena/db";
 import { AgentManager } from "../agents/AgentManager";
 import { HandRecorder } from "../recording/HandRecorder";
 import { listHands } from "./history";
+import type { TableLease } from "./ownership";
 import { buildRoster } from "../agents/roster";
 import { RunStatusReporter, statusFileWriter, type RunStatusSnapshot } from "../runs/RunStatus";
 import { CheckedClient, InformationCheck, LIMITS } from "../runs/shared";
@@ -33,6 +34,8 @@ export interface SessionListener {
   status(snapshot: RunStatusSnapshot): void;
   run(info: RunInfo): void;
   handResult(result: HandResult): void;
+  /** A transition's events were published (players' private views refresh here). */
+  transition?(): void;
 }
 
 export interface SessionOptions {
@@ -54,6 +57,12 @@ export interface SessionOptions {
   practiceLatencyMs?: number;
   /** Persist hands, events, seat sessions and decisions (the M1 HandRecorder). */
   db?: ArenaDb;
+  /** Ownership lease: fences every write and keys the recorded table (M4). */
+  lease?: TableLease;
+  /** A human's decision time per turn (default 20 s). */
+  humanActionMs?: number;
+  /** A disconnected human is sat out at the first hand boundary after this. */
+  disconnectGraceMs?: number;
 }
 
 export interface PersistenceReport {
@@ -116,7 +125,15 @@ export class ArenaSession {
         : new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: LIMITS.maxPerDecisionUsd, sessionCapUsd: o.sessionCapUsd });
     const scheduler = new RealScheduler();
     this.actor = new TableActor(
-      { ...DEFAULT_TABLE_CONFIG, tableId: o.runId, name: "Deep Field I", agentTimeoutMs: LIMITS.decisionTimeoutMs, interHandMs: o.interHandMs },
+      {
+        ...DEFAULT_TABLE_CONFIG,
+        tableId: o.runId,
+        name: "Deep Field I",
+        agentTimeoutMs: LIMITS.decisionTimeoutMs,
+        interHandMs: o.interHandMs,
+        ...(o.humanActionMs ? { humanActionMs: o.humanActionMs } : {}),
+        ...(o.disconnectGraceMs !== undefined ? { disconnectGraceMs: o.disconnectGraceMs } : {}),
+      },
       { scheduler },
     );
     this.info = new InformationCheck(this.actor);
@@ -168,7 +185,8 @@ export class ArenaSession {
       onDecision: (decision) => this.onDecision(decision),
     });
     this.manager.start();
-    agents.occupants.forEach((occupant, seat) => this.actor.setSeatPolicy(seat, { refill: occupant }));
+    // Every AI seat may be taken over by a human at a hand boundary; the AI refills it when they leave.
+    agents.occupants.forEach((occupant, seat) => this.actor.setSeatPolicy(seat, { refill: occupant, claimable: true }));
   }
 
   static async create(o: SessionOptions, listener: SessionListener): Promise<ArenaSession> {
@@ -189,11 +207,16 @@ export class ArenaSession {
 
   /** Record this run through the M1 HandRecorder. Called before the table starts. */
   private async attachRecorder(db: ArenaDb): Promise<void> {
-    const recorder = new HandRecorder(db, (error) => {
-      this.persistence.writeErrors++;
-      console.error(String((error as Error).message)); // RecorderWriteError: operation and Postgres code only
-    });
-    await recorder.registerTable(this.actor.config);
+    const lease = this.o.lease;
+    const recorder = new HandRecorder(
+      db,
+      (error) => {
+        this.persistence.writeErrors++;
+        console.error(String((error as Error).message)); // RecorderWriteError: operation and Postgres code only
+      },
+      lease ? (tx) => lease.guard(tx) : undefined,
+    );
+    await recorder.registerTable(this.actor.config, lease?.key);
     this.actor.subscribe(recorder);
     this.telemetry.onRecord((r) => recorder.aiDecision(r));
     this.recorder = recorder;
@@ -279,6 +302,7 @@ export class ArenaSession {
       this.listener.event(env, i === batch.length - 1 ? view : null);
       if (result) this.listener.handResult(result);
     });
+    this.listener.transition?.();
   }
 
   private onEvent(env: EventEnvelope): void {
@@ -351,6 +375,13 @@ export class ArenaSession {
     });
   }
 
+  /** Stop now, mid-hand if need be (ownership lost). The new owner's recovery voids the hand. */
+  halt(reason: string): Promise<void> {
+    this.halted = true;
+    return this.finish(reason);
+  }
+  private halted = false;
+
   private finish(reason: string): Promise<void> {
     this.finishing ??= (async () => {
       this.flushEvents();
@@ -359,7 +390,7 @@ export class ArenaSession {
       this.actor.stop();
       await this.manager.idle();
       await this.mock?.close();
-      if (this.recorder && this.o.db) {
+      if (this.recorder && this.o.db && !this.halted) {
         await this.recorder.flush();
         const stored = await listHands(this.o.db, { limit: 100, runId: this.o.runId });
         this.persistence.storedHands = stored.length;
