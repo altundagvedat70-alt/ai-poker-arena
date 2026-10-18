@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
-import { ModelRegistry } from "@arena/ai";
+import { ModelRegistry, defaultLineup, resolveLineup } from "@arena/ai";
 import { schema } from "@arena/db";
 import { createTestDatabase, testDatabaseAvailable } from "@arena/db/testing";
 import type { EventEnvelope, HandDetail, HandSummary, ServerMessage } from "@arena/protocol";
@@ -221,7 +221,7 @@ describe.skipIf(!available)("persistence and recovery (Postgres)", () => {
         hands: 20,
         // Below one worst-case request reservation: the first reservation is refused.
         sessionCapUsd: 0.003,
-        registry,
+        lineup: resolveLineup(registry, defaultLineup(registry), { promptTokens: 1_000 }).lineup!,
         ledgerPath: join(mkdtempSync(join(tmpdir(), "arena-")), "ledger.json"),
         minThinkDisplayMs: 0,
         interHandMs: 10,

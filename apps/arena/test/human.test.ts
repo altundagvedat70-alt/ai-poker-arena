@@ -353,6 +353,31 @@ describe("human players: leaving, sitting out, reconnecting", () => {
     expect(actor().chipAudit().balanced).toBe(true);
   }, 120_000);
 
+  it("survives a seated human disconnecting and reconnecting after the session has finished (production crash 2026-10-18)", async () => {
+    const a = await startArena({ hands: 3 });
+    await a.start(3);
+    const p = await player(a, "Owner");
+    await p.client.command({ type: "take_seat", seat: 1 });
+    const stop = autoplay(p.client);
+    cleanups.push(stop);
+    await until(() => p.client.you?.seat === 1, 60_000);
+    await until(() => a.server.currentSession!.finished, 60_000);
+    stop();
+    // The table is stopped but the session object remains; socket close and a new
+    // authenticated connection used to throw "Table is stopped" from an event
+    // handler, which crashed the arena process.
+    p.client.close();
+    await until(() => p.client.closed !== null);
+    const ticket = (await a.internal("ticket", { token: p.token })).body.ticket!;
+    const back = await Client.open(a.port, ticket);
+    await until(() => back.you !== undefined);
+    back.close();
+    await new Promise((r) => setTimeout(r, 100));
+    expect((await fetch(`${a.base}/api/health`)).status).toBe(200);
+    // A new session starts normally afterwards.
+    await a.start(2);
+  }, 120_000);
+
   it("rotates the button and blinds through the human seat and conserves chips every hand", async () => {
     const a = await startArena({ actionMs: 20_000, latencyMs: 25 });
     await a.start(100);

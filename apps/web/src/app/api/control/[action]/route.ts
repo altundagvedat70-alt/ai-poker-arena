@@ -1,6 +1,6 @@
 import { forward, rejectCrossSite, requireOwner } from "@/lib/operator";
 
-const ACTIONS = new Set(["start", "pause", "resume", "stop"]);
+const ACTIONS = new Set(["start", "pause", "resume", "stop", "probe"]);
 
 export async function POST(request: Request, context: { params: Promise<{ action: string }> }): Promise<Response> {
   const denied = rejectCrossSite(request) ?? (await requireOwner(request));

@@ -1,6 +1,6 @@
 {
-  "$comment": "Six seats, six model families. Prices are USD per token from GET https://openrouter.ai/api/v1/models on 2026-10-17; see MODEL-CONFIGURATION.md. Never substitute a model silently: change this file and the doc together.",
-  "catalogSnapshot": "2026-10-17",
+  "$comment": "Models the owner may seat. Exact OpenRouter IDs and USD-per-token prices from GET https://openrouter.ai/api/v1/models on 2026-10-18; see MODEL-CONFIGURATION.md. Never substitute a model silently: change this file and the doc together.",
+  "catalogSnapshot": "2026-10-18",
   "models": [
     {
       "id": "openai/gpt-6-luna",
@@ -10,7 +10,7 @@
       "pricing": {
         "prompt": 1e-07,
         "completion": 5e-07,
-        "request": 0,
+        "request": 0.0,
         "overrides": [
           {
             "minPromptTokens": 272000,
@@ -22,8 +22,20 @@
       "maxTokens": 4096,
       "reasoning": {
         "supported": true,
-        "effort": null
-      }
+        "effort": null,
+        "mandatory": false,
+        "efforts": [
+          "max",
+          "xhigh",
+          "high",
+          "medium",
+          "low",
+          "none"
+        ],
+        "providerDefault": "medium"
+      },
+      "tier": "economy",
+      "maxTokensCeiling": 4096
     },
     {
       "id": "anthropic/claude-haiku-5.5",
@@ -33,7 +45,7 @@
       "pricing": {
         "prompt": 1e-07,
         "completion": 5e-07,
-        "request": 0,
+        "request": 0.0,
         "overrides": [
           {
             "minPromptTokens": 100000,
@@ -45,8 +57,20 @@
       "maxTokens": 4096,
       "reasoning": {
         "supported": true,
-        "effort": null
-      }
+        "effort": null,
+        "mandatory": false,
+        "efforts": [
+          "max",
+          "xhigh",
+          "high",
+          "medium",
+          "low",
+          "none"
+        ],
+        "providerDefault": "medium"
+      },
+      "tier": "economy",
+      "maxTokensCeiling": 4096
     },
     {
       "id": "google/gemini-3.1-flash-lite",
@@ -56,14 +80,25 @@
       "pricing": {
         "prompt": 2.5e-07,
         "completion": 1.5e-06,
-        "request": 0,
+        "request": 0.0,
         "internalReasoning": 1.5e-06
       },
       "maxTokens": 4096,
       "reasoning": {
         "supported": true,
-        "effort": null
-      }
+        "effort": null,
+        "mandatory": false,
+        "efforts": [
+          "high",
+          "medium",
+          "low",
+          "minimal",
+          "none"
+        ],
+        "providerDefault": "minimal"
+      },
+      "tier": "economy",
+      "maxTokensCeiling": 4096
     },
     {
       "id": "deepseek/deepseek-v4-flash",
@@ -73,13 +108,22 @@
       "pricing": {
         "prompt": 9.1e-08,
         "completion": 1.82e-07,
-        "request": 0
+        "request": 0.0
       },
       "maxTokens": 4096,
       "reasoning": {
         "supported": true,
-        "effort": null
-      }
+        "effort": null,
+        "mandatory": false,
+        "efforts": [
+          "xhigh",
+          "high",
+          "none"
+        ],
+        "providerDefault": "high"
+      },
+      "tier": "economy",
+      "maxTokensCeiling": 4096
     },
     {
       "id": "qwen/qwen3.8-flash",
@@ -89,14 +133,19 @@
       "pricing": {
         "prompt": 1.5e-07,
         "completion": 4.7e-07,
-        "request": 0
+        "request": 0.0
       },
       "maxTokens": 4096,
       "reasoning": {
         "supported": true,
         "effort": null,
-        "maxTokens": 512
-      }
+        "maxTokens": 512,
+        "mandatory": false,
+        "efforts": [],
+        "providerDefault": null
+      },
+      "tier": "economy",
+      "maxTokensCeiling": 4096
     },
     {
       "id": "meta-llama/llama-4-maverick",
@@ -106,13 +155,318 @@
       "pricing": {
         "prompt": 1.875e-07,
         "completion": 6.525e-07,
-        "request": 0
+        "request": 0.0
       },
       "maxTokens": 1024,
       "reasoning": {
         "supported": false,
-        "effort": null
-      }
+        "effort": null,
+        "mandatory": false,
+        "efforts": [],
+        "providerDefault": null
+      },
+      "tier": "economy",
+      "maxTokensCeiling": 1024
+    },
+    {
+      "id": "anthropic/claude-sonnet-5.5",
+      "canonicalSlug": "anthropic/claude-sonnet-5.5-20260928",
+      "family": "Anthropic",
+      "label": "Claude Sonnet 5.5",
+      "pricing": {
+        "prompt": 2e-06,
+        "completion": 1e-05,
+        "request": 0.0
+      },
+      "maxTokens": 2048,
+      "reasoning": {
+        "supported": true,
+        "effort": "low",
+        "mandatory": true,
+        "efforts": [
+          "max",
+          "xhigh",
+          "high",
+          "medium",
+          "low"
+        ],
+        "providerDefault": "high"
+      },
+      "tier": "balanced",
+      "maxTokensCeiling": 4096
+    },
+    {
+      "id": "openai/gpt-6-sol",
+      "canonicalSlug": "openai/gpt-6-sol-20260922",
+      "family": "OpenAI",
+      "label": "GPT-6 Sol",
+      "pricing": {
+        "prompt": 2e-06,
+        "completion": 1e-05,
+        "request": 0.0,
+        "overrides": [
+          {
+            "minPromptTokens": 272000,
+            "prompt": 4e-06,
+            "completion": 1.5e-05
+          }
+        ]
+      },
+      "maxTokens": 2048,
+      "reasoning": {
+        "supported": true,
+        "effort": "low",
+        "mandatory": false,
+        "efforts": [
+          "max",
+          "xhigh",
+          "high",
+          "medium",
+          "low",
+          "none"
+        ],
+        "providerDefault": "medium"
+      },
+      "tier": "balanced",
+      "maxTokensCeiling": 4096
+    },
+    {
+      "id": "openai/gpt-6.1-sol",
+      "canonicalSlug": "openai/gpt-6.1-sol-20260929",
+      "family": "OpenAI",
+      "label": "GPT-6.1 Sol",
+      "pricing": {
+        "prompt": 2e-06,
+        "completion": 1e-05,
+        "request": 0.0,
+        "overrides": [
+          {
+            "minPromptTokens": 272000,
+            "prompt": 4e-06,
+            "completion": 1.5e-05
+          }
+        ]
+      },
+      "maxTokens": 2048,
+      "reasoning": {
+        "supported": true,
+        "effort": "low",
+        "mandatory": true,
+        "efforts": [
+          "max",
+          "xhigh",
+          "high",
+          "medium",
+          "low"
+        ],
+        "providerDefault": "medium"
+      },
+      "tier": "balanced",
+      "maxTokensCeiling": 4096
+    },
+    {
+      "id": "google/gemini-4-argon",
+      "canonicalSlug": "google/gemini-4-argon-20261013",
+      "family": "Google",
+      "label": "Gemini 4 Argon",
+      "pricing": {
+        "prompt": 2e-06,
+        "completion": 1e-05,
+        "request": 0.0,
+        "internalReasoning": 1e-05
+      },
+      "maxTokens": 2048,
+      "reasoning": {
+        "supported": true,
+        "effort": "low",
+        "mandatory": true,
+        "efforts": [
+          "high",
+          "medium",
+          "low"
+        ],
+        "providerDefault": "medium"
+      },
+      "tier": "balanced",
+      "maxTokensCeiling": 4096
+    },
+    {
+      "id": "anthropic/claude-opus-5.5",
+      "canonicalSlug": "anthropic/claude-opus-5.5-20260921",
+      "family": "Anthropic",
+      "label": "Claude Opus 5.5",
+      "pricing": {
+        "prompt": 4e-06,
+        "completion": 2e-05,
+        "request": 0.0
+      },
+      "maxTokens": 2048,
+      "reasoning": {
+        "supported": true,
+        "effort": "low",
+        "mandatory": true,
+        "efforts": [
+          "max",
+          "xhigh",
+          "high",
+          "medium",
+          "low"
+        ],
+        "providerDefault": "high"
+      },
+      "tier": "frontier",
+      "maxTokensCeiling": 4096
+    },
+    {
+      "id": "anthropic/claude-fable-5.1",
+      "canonicalSlug": "anthropic/claude-fable-5.1-20260831",
+      "family": "Anthropic",
+      "label": "Claude Fable 5.1",
+      "pricing": {
+        "prompt": 1e-05,
+        "completion": 5e-05,
+        "request": 0.0
+      },
+      "maxTokens": 2048,
+      "reasoning": {
+        "supported": true,
+        "effort": "low",
+        "mandatory": true,
+        "efforts": [
+          "max",
+          "xhigh",
+          "high",
+          "medium",
+          "low"
+        ],
+        "providerDefault": "high"
+      },
+      "tier": "frontier",
+      "maxTokensCeiling": 4096
+    },
+    {
+      "id": "openai/gpt-6-astra",
+      "canonicalSlug": "openai/gpt-6-astra-20260903",
+      "family": "OpenAI",
+      "label": "GPT-6 Astra",
+      "pricing": {
+        "prompt": 1e-05,
+        "completion": 5e-05,
+        "request": 0.0,
+        "overrides": [
+          {
+            "minPromptTokens": 272000,
+            "prompt": 2e-05,
+            "completion": 7.5e-05
+          }
+        ]
+      },
+      "maxTokens": 2048,
+      "reasoning": {
+        "supported": true,
+        "effort": "low",
+        "mandatory": true,
+        "efforts": [
+          "max",
+          "xhigh",
+          "high",
+          "medium",
+          "low"
+        ],
+        "providerDefault": "medium"
+      },
+      "tier": "frontier",
+      "maxTokensCeiling": 4096
     }
-  ]
+  ],
+  "presets": {
+    "budget": {
+      "label": "Budget",
+      "description": "The six economical models from the first live runs. Cents per game.",
+      "decisionTimeoutMs": 30000,
+      "maxPerDecisionUsd": 0.02,
+      "seats": [
+        {
+          "modelId": "openai/gpt-6-luna"
+        },
+        {
+          "modelId": "anthropic/claude-haiku-5.5"
+        },
+        {
+          "modelId": "google/gemini-3.1-flash-lite"
+        },
+        {
+          "modelId": "deepseek/deepseek-v4-flash"
+        },
+        {
+          "modelId": "qwen/qwen3.8-flash"
+        },
+        {
+          "modelId": "meta-llama/llama-4-maverick"
+        }
+      ]
+    },
+    "balanced": {
+      "label": "Balanced",
+      "description": "Three strong mid-priced models with three economical ones.",
+      "decisionTimeoutMs": 45000,
+      "maxPerDecisionUsd": 0.05,
+      "seats": [
+        {
+          "modelId": "anthropic/claude-sonnet-5.5",
+          "effort": "low"
+        },
+        {
+          "modelId": "openai/gpt-6-sol",
+          "effort": "low"
+        },
+        {
+          "modelId": "google/gemini-4-argon",
+          "effort": "low"
+        },
+        {
+          "modelId": "anthropic/claude-haiku-5.5"
+        },
+        {
+          "modelId": "deepseek/deepseek-v4-flash"
+        },
+        {
+          "modelId": "openai/gpt-6-luna"
+        }
+      ]
+    },
+    "frontier": {
+      "label": "Frontier",
+      "description": "The most capable models at low reasoning effort. Dollars per game: check the estimate.",
+      "decisionTimeoutMs": 60000,
+      "maxPerDecisionUsd": 0.15,
+      "seats": [
+        {
+          "modelId": "anthropic/claude-opus-5.5",
+          "effort": "low"
+        },
+        {
+          "modelId": "anthropic/claude-fable-5.1",
+          "effort": "low"
+        },
+        {
+          "modelId": "openai/gpt-6-astra",
+          "effort": "low"
+        },
+        {
+          "modelId": "openai/gpt-6.1-sol",
+          "effort": "low"
+        },
+        {
+          "modelId": "google/gemini-4-argon",
+          "effort": "low"
+        },
+        {
+          "modelId": "anthropic/claude-sonnet-5.5",
+          "effort": "low"
+        }
+      ]
+    }
+  },
+  "defaultPreset": "budget"
 }

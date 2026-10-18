@@ -24,7 +24,7 @@ describe("RunStatusReporter", () => {
     mock.setBehavior((r) => (r.model === SLOW ? { kind: "slow", delayMs: 2_000 } : { kind: "legal" }));
     const telemetry = new AgentTelemetry();
     const budget = new BudgetManager({ totalUsd: 5, maxPerDecisionUsd: 0.02, sessionCapUsd: 0.25 });
-    const roster = buildRoster({ registry, client: new OpenRouterClient({ apiKey: KEY, baseUrl: mock.url }), budget, telemetry, timeoutMs: 300, dataCollection: "deny" });
+    const roster = buildRoster({ seats: registry.defaultSeats(), client: new OpenRouterClient({ apiKey: KEY, baseUrl: mock.url }), budget, telemetry, timeoutMs: 300, dataCollection: "deny" });
     const scheduler = new RealScheduler();
     const actor = new TableActor(
       { ...DEFAULT_TABLE_CONFIG, tableId: "status-test", name: "status", agentTimeoutMs: 300, agentGraceMs: 500, interHandMs: 1 },

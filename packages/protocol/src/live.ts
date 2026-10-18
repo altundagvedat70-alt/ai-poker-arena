@@ -106,9 +106,122 @@ export const RosterEntrySchema = z
     reasoning: z.string(),
     /** USD per million tokens. */
     pricePerMTok: z.object({ input: z.number(), output: z.number() }).strict(),
+    /** Completion budget per request (reasoning included). */
+    maxTokens: z.number().int().optional(),
   })
   .strict();
 export type RosterEntry = z.infer<typeof RosterEntrySchema>;
+
+/* ── AI lineup (owner settings; frozen into each run) ───────────────────── */
+
+export const ReasoningEffortSchema = z.enum(["max", "xhigh", "high", "medium", "low", "minimal", "none"]);
+export type ReasoningEffortName = z.infer<typeof ReasoningEffortSchema>;
+
+export const SeatSettingSchema = z
+  .object({
+    modelId: z.string().max(120),
+    /** Omitted: the model's configured default. null: the provider's default. */
+    effort: ReasoningEffortSchema.nullable().optional(),
+    maxTokens: z.number().int().positive().max(1_000_000).optional(),
+  })
+  .strict();
+export type SeatSetting = z.infer<typeof SeatSettingSchema>;
+
+export const LineupSettingsSchema = z
+  .object({
+    preset: z.string().max(40).nullable(),
+    seats: z.array(SeatSettingSchema).length(6),
+    decisionTimeoutMs: z.number().int(),
+    maxPerDecisionUsd: z.number(),
+  })
+  .strict();
+export type LineupSettings = z.infer<typeof LineupSettingsSchema>;
+
+/** What a run was started with (frozen). */
+export const RunLineupSchema = z
+  .object({ hash: z.string(), preset: z.string().nullable(), decisionTimeoutMs: z.number().int(), maxPerDecisionUsd: z.number() })
+  .strict();
+export type RunLineup = z.infer<typeof RunLineupSchema>;
+
+export const LineupIssueSchema = z.object({ seat: z.number().int().nullable(), level: z.enum(["error", "warning"]), message: z.string() }).strict();
+export type LineupIssueView = z.infer<typeof LineupIssueSchema>;
+
+export const SeatEstimateSchema = z
+  .object({
+    seat: z.number().int(),
+    modelId: z.string(),
+    label: z.string(),
+    tier: z.enum(["economy", "balanced", "frontier"]),
+    reasoning: z.string(),
+    maxTokens: z.number().int(),
+    /** USD: the most one request can cost, and a typical decision. */
+    perRequestWorstUsd: z.number(),
+    typicalPerDecisionUsd: z.number(),
+  })
+  .strict();
+export type SeatEstimate = z.infer<typeof SeatEstimateSchema>;
+
+export const ModelInfoSchema = z
+  .object({
+    id: z.string(),
+    label: z.string(),
+    family: z.string(),
+    tier: z.enum(["economy", "balanced", "frontier"]),
+    /** USD per million tokens (the higher of configured and live). */
+    pricePerMTok: z.object({ input: z.number(), output: z.number(), reasoning: z.number().nullable() }).strict(),
+    reasoning: z
+      .object({
+        supported: z.boolean(),
+        mandatory: z.boolean(),
+        efforts: z.array(ReasoningEffortSchema),
+        providerDefault: ReasoningEffortSchema.nullable(),
+        /** The configured default: an effort, a token budget, or the provider's default. */
+        configured: z.string(),
+      })
+      .strict(),
+    maxTokens: z.number().int(),
+    maxTokensCeiling: z.number().int(),
+    availability: z.object({ status: z.enum(["available", "missing", "deprecated", "unsuitable", "unchecked"]), detail: z.string().nullable() }).strict(),
+    /** From this arena's own recorded live decisions; null when there are none. */
+    observedLatency: z.object({ decisions: z.number().int(), p50Ms: z.number(), p90Ms: z.number() }).strict().nullable(),
+    latencyNote: z.string(),
+  })
+  .strict();
+export type ModelInfo = z.infer<typeof ModelInfoSchema>;
+
+export const LineupEvaluationSchema = z
+  .object({
+    hash: z.string().nullable(),
+    issues: z.array(LineupIssueSchema),
+    /** No errors, and every seat is available and fits the per-decision cap. */
+    liveReady: z.boolean(),
+    seats: z.array(SeatEstimateSchema),
+    perHandTypicalUsd: z.number(),
+    perHandWorstUsd: z.number(),
+  })
+  .strict();
+export type LineupEvaluation = z.infer<typeof LineupEvaluationSchema>;
+
+export const ModelsStateSchema = z
+  .object({
+    catalog: z.object({ snapshot: z.string(), checkedAt: z.string().nullable(), error: z.string().nullable() }).strict(),
+    models: z.array(ModelInfoSchema),
+    presets: z.array(z.object({ name: z.string(), label: z.string(), description: z.string(), settings: LineupSettingsSchema }).strict()),
+    settings: LineupSettingsSchema,
+    evaluation: LineupEvaluationSchema,
+    limits: z
+      .object({
+        decisionTimeoutMs: z.object({ min: z.number(), max: z.number() }).strict(),
+        maxPerDecisionUsd: z.object({ min: z.number(), max: z.number() }).strict(),
+        maxTokens: z.object({ min: z.number(), max: z.number() }).strict(),
+      })
+      .strict(),
+    /** A run is active: saved changes apply to the next run. */
+    runActive: z.boolean(),
+    updatedAt: z.string().nullable(),
+  })
+  .strict();
+export type ModelsState = z.infer<typeof ModelsStateSchema>;
 
 export const RunModeSchema = z.enum(["practice", "live"]);
 export type RunMode = z.infer<typeof RunModeSchema>;
@@ -126,6 +239,7 @@ export const RunInfoSchema = z
     sessionCapUsd: z.number(),
     startedAt: z.string(),
     roster: z.array(RosterEntrySchema),
+    lineup: RunLineupSchema.optional(),
   })
   .strict();
 export type RunInfo = z.infer<typeof RunInfoSchema>;
@@ -330,6 +444,11 @@ export const QuoteSchema = z
     keyConfigured: z.boolean(),
     estimate: z.object({ typicalUsd: z.number(), worstCaseUsd: z.number(), perDecisionCapUsd: z.number() }).strict(),
     ledger: z.object({ spentUsd: z.number(), totalUsd: z.number(), remainingUsd: z.number() }).strict(),
+    /** The lineup this quote is for; a live start is refused if the lineup changes. */
+    lineup: z.object({ hash: z.string(), preset: z.string().nullable(), decisionTimeoutMs: z.number().int(), seats: z.array(SeatEstimateSchema) }).strict().optional(),
+    /** The lineup can be played live (every seat available and within the per-decision cap). */
+    liveReady: z.boolean().optional(),
+    issues: z.array(z.string()).optional(),
     notice: z.string(),
   })
   .strict();

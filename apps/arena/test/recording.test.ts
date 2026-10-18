@@ -227,7 +227,7 @@ describe.skipIf(!available)("persistence (Postgres)", () => {
     const mock = await startMockOpenRouter({ apiKey: "k", costPerRequest: 0.0002 });
     const telemetry = new AgentTelemetry();
     const roster = buildRoster({
-      registry: ModelRegistry.fromJson(models),
+      seats: ModelRegistry.fromJson(models).defaultSeats(),
       client: new OpenRouterClient({ apiKey: "k", baseUrl: mock.url }),
       budget: new BudgetManager({ totalUsd: 5, maxPerDecisionUsd: 0.02 }),
       telemetry,

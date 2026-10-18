@@ -1,11 +1,12 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
-import { LIVE_CONFIRMATION_PHRASE, type HandResult, type Quote, type SpectatorView } from "@arena/protocol";
+import { LIVE_CONFIRMATION_PHRASE, type HandResult, type ModelsState, type Quote, type SpectatorView } from "@arena/protocol";
 import { AnimationQueue } from "@/lib/live/animation";
 import { chips, seconds, usd } from "@/lib/live/format";
 import { initialState, reduce } from "@/lib/live/reducer";
 import { ArenaSocket } from "@/lib/live/socket";
+import { ModelsDialog } from "./Models";
 import { Rail } from "./Rail";
 import { Starfield } from "./Starfield";
 import { ActionBar, PlayerPanel, SeatDialog, SignInDialog, playerApi, type You } from "./Player";
@@ -40,6 +41,7 @@ export function Arena({ wsUrl, accessMode = "open" }: { wsUrl: string; accessMod
   const [reducedMotion, setReducedMotion] = useState(false);
   const [notice, setNotice] = useState<{ text: string; tone: "info" | "error" } | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [modelsOpen, setModelsOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const socketRef = useRef<ArenaSocket | null>(null);
   // Human player (M4): identity, private seat state, and pending commands.
@@ -273,6 +275,9 @@ export function Arena({ wsUrl, accessMode = "open" }: { wsUrl: string; accessMod
           <button className="btn btn--primary" onClick={() => setDialogOpen(true)} disabled={active || busy} data-testid="start">
             Start AI Game
           </button>
+          <button className="btn" onClick={() => setModelsOpen(true)} disabled={busy} data-testid="models">
+            Models
+          </button>
           <button className="btn" onClick={() => act("pause")} disabled={phase !== "running" || busy} data-testid="pause">
             Pause after hand
           </button>
@@ -384,8 +389,13 @@ export function Arena({ wsUrl, accessMode = "open" }: { wsUrl: string; accessMod
             setDialogOpen(false);
             setNotice({ text, tone: "info" });
           }}
+          onChangeModels={() => {
+            setDialogOpen(false);
+            setModelsOpen(true);
+          }}
         />
       )}
+      {modelsOpen && <ModelsDialog onClose={() => setModelsOpen(false)} onSaved={(text) => setNotice({ text, tone: "info" })} />}
     </div>
   );
 }
@@ -420,7 +430,7 @@ function Stat({ label, value, warn = false, testId }: { label: string; value: st
 
 /* ── Start dialog: practice is free; live requires a quote and a typed confirmation ── */
 
-function StartDialog({ onClose, onStarted }: { onClose: () => void; onStarted: (text: string) => void }) {
+function StartDialog({ onClose, onStarted, onChangeModels }: { onClose: () => void; onStarted: (text: string) => void; onChangeModels: () => void }) {
   const ref = useRef<HTMLDialogElement>(null);
   const [mode, setMode] = useState<"practice" | "live">("practice");
   const [hands, setHands] = useState(20);
@@ -430,11 +440,16 @@ function StartDialog({ onClose, onStarted }: { onClose: () => void; onStarted: (
   const [typed, setTyped] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // The saved AI lineup: what this game will play (frozen when it starts).
+  const [lineup, setLineup] = useState<ModelsState | null>(null);
 
   useEffect(() => {
     const d = ref.current;
     if (d && !d.open) d.showModal();
+    void control("/api/lineup").then((r) => r.ok && setLineup(r.body as unknown as ModelsState));
   }, []);
+  const labelOf = (id: string) => lineup?.models.find((m) => m.id === id)?.label ?? id;
+  const presetLabel = lineup?.settings.preset ? (lineup.presets.find((p) => p.name === lineup.settings.preset)?.label ?? lineup.settings.preset) : "Custom";
   // Any change to the live settings invalidates the quote and the confirmation.
   useEffect(() => {
     setQuote(null);
@@ -442,7 +457,7 @@ function StartDialog({ onClose, onStarted }: { onClose: () => void; onStarted: (
   }, [liveHands, maxUsd, mode]);
 
   const quoteValid = quote !== null && quote.hands === liveHands && quote.maxUsd === maxUsd && quote.expiresAt > Date.now();
-  const canStartLive = quoteValid && quote!.keyConfigured && typed === LIVE_CONFIRMATION_PHRASE && !busy;
+  const canStartLive = quoteValid && quote!.keyConfigured && quote!.liveReady !== false && typed === LIVE_CONFIRMATION_PHRASE && !busy;
 
   const getQuote = async () => {
     setError(null);
@@ -476,8 +491,27 @@ function StartDialog({ onClose, onStarted }: { onClose: () => void; onStarted: (
           </button>
           <button type="button" role="radio" aria-checked={mode === "live"} className={`mode mode--live${mode === "live" ? " mode--on" : ""}`} onClick={() => setMode("live")} data-testid="mode-live">
             <span className="mode__title">Live · billable</span>
-            <span className="mode__text">Six real LLMs through OpenRouter, billed to your key. Requires an estimate and a typed confirmation.</span>
+            <span className="mode__text">The six models in your lineup through OpenRouter, billed to your key. Requires an estimate and a typed confirmation.</span>
           </button>
+        </div>
+
+        <div className="lineup-summary" data-testid="start-lineup">
+          <div className="lineup-summary__top">
+            <span>
+              AI lineup: <strong>{lineup ? presetLabel : "…"}</strong>
+              {lineup && <span className="num"> · {Math.round(lineup.settings.decisionTimeoutMs / 1000)} s per decision</span>}
+            </span>
+            <button type="button" className="btn btn--ghost btn--small" onClick={onChangeModels} data-testid="start-change-models">
+              Change…
+            </button>
+          </div>
+          {lineup && (
+            <ol>
+              {lineup.settings.seats.map((s, i) => (
+                <li key={i}>{labelOf(s.modelId)}</li>
+              ))}
+            </ol>
+          )}
         </div>
 
         {mode === "practice" ? (
@@ -524,7 +558,36 @@ function StartDialog({ onClose, onStarted }: { onClose: () => void; onStarted: (
                     </dd>
                   </div>
                 </dl>
-                <p className="quote__notice">{quote.notice}</p>
+                {quote.lineup && (
+                  <table className="quote__seats num" data-testid="quote-seats">
+                    <thead>
+                      <tr>
+                        <th scope="col">Seat</th>
+                        <th scope="col">Model</th>
+                        <th scope="col">≈ per decision</th>
+                        <th scope="col">≤ per request</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {quote.lineup.seats.map((s) => (
+                        <tr key={s.seat}>
+                          <td>{s.seat + 1}</td>
+                          <td>{s.label}</td>
+                          <td>{usd(s.typicalPerDecisionUsd)}</td>
+                          <td>{usd(s.perRequestWorstUsd)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+                <p className="quote__notice">
+                  {quote.notice} Per-decision cap: ${quote.estimate.perDecisionCapUsd}.
+                </p>
+                {quote.liveReady === false && (
+                  <p className="quote__warn" data-testid="quote-not-ready">
+                    This lineup cannot be played live: {(quote.issues ?? []).join(" ")}
+                  </p>
+                )}
                 {!quote.keyConfigured && <p className="quote__warn">The arena server has no OpenRouter key configured, so a live session cannot start.</p>}
                 <label className="field">
                   <span>

@@ -1,8 +1,9 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { ModelRegistry } from "@arena/ai";
+import { ModelRegistry, fetchCatalog } from "@arena/ai";
 import { connect, runMigrations } from "@arena/db";
 import { recoverAfterRestart } from "../recording/recovery";
+import { openRouterKeySource } from "./apiKey";
 import { ArenaServer } from "./ArenaServer";
 import { TableLease } from "./ownership";
 
@@ -13,8 +14,9 @@ const DEFAULT_TABLE_KEY = "deep-field-1";
 /*
  * Arena server entry: `pnpm arena:server` (or `pnpm arena:dev` for server + web).
  *
- * Reads ai-poker-arena/.env for OPENROUTER_API_KEY (used only when an
- * operator confirms a live run). ARENA_OPERATOR_TOKEN enables the operator
+ * The OpenRouter key comes from OPENROUTER_API_KEY_FILE (deployment) or
+ * OPENROUTER_API_KEY in ai-poker-arena/.env, and is used only when an
+ * operator confirms a live run or a live model check (see apiKey.ts). ARENA_OPERATOR_TOKEN enables the operator
  * routes; the web app's server receives the same token from the dev launcher.
  * Starts no run on its own.
  */
@@ -48,13 +50,17 @@ if (process.env.DATABASE_URL && process.env.ARENA_PERSISTENCE !== "off") {
   console.log("persistence: off (no DATABASE_URL)");
 }
 const origins = (process.env.ARENA_WEB_ORIGINS ?? "http://127.0.0.1:3000,http://localhost:3000").split(",").map((o) => o.trim());
+const apiKey = openRouterKeySource();
 const registry = ModelRegistry.fromJson(JSON.parse(readFileSync(resolve(ROOT, "config/models.json"), "utf8")));
 const server = new ArenaServer({
   registry,
   ledgerPath: resolve(ROOT, ".arena/budget-ledger.json"),
   statusDir: resolve(ROOT, ".arena/runs"),
-  // ARENA_DISABLE_LIVE=1 (browser tests, demos): live runs are impossible even with a key in .env.
-  apiKey: () => (process.env.ARENA_DISABLE_LIVE === "1" ? undefined : process.env.OPENROUTER_API_KEY?.trim() || undefined),
+  // ARENA_DISABLE_LIVE=1 (browser tests, demos): live runs are impossible even with a key.
+  apiKey,
+  tableKey: TABLE_KEY,
+  // The public model catalog (free, no key): availability and price checks for the Models screen.
+  fetchCatalog: process.env.ARENA_CATALOG_CHECK === "off" ? null : () => fetchCatalog(),
   operatorToken: process.env.ARENA_OPERATOR_TOKEN || undefined,
   allowedOrigins: origins,
   ...(lease && db ? { db: db.db, recovery, lease } : {}),
@@ -110,7 +116,7 @@ if (lease && db) {
   if (!owned.isOwner) console.log(`ownership: standby for ${TABLE_KEY} (another server owns it)`);
 }
 console.log(
-  `arena server on http://${host}:${bound} (spectator socket /live); operator routes ${process.env.ARENA_OPERATOR_TOKEN ? "enabled" : "DISABLED (no ARENA_OPERATOR_TOKEN)"}; live runs ${process.env.ARENA_DISABLE_LIVE === "1" ? "DISABLED" : "need operator confirmation"}; access ${process.env.ARENA_ACCESS_MODE === "owner" ? "OWNER-ONLY" : "open (development)"}; no run started`,
+  `arena server on http://${host}:${bound} (spectator socket /live); operator routes ${process.env.ARENA_OPERATOR_TOKEN ? "enabled" : "DISABLED (no ARENA_OPERATOR_TOKEN)"}; live runs ${process.env.ARENA_DISABLE_LIVE === "1" ? "DISABLED" : "need operator confirmation"}; OpenRouter key ${apiKey.describe()}; access ${process.env.ARENA_ACCESS_MODE === "owner" ? "OWNER-ONLY" : "open (development)"}; no run started`,
 );
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {

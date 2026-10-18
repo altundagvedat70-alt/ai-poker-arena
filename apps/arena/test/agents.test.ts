@@ -45,7 +45,7 @@ async function startTable(opts: { behavior?: (model: string, n: number) => Behav
   const budget = new BudgetManager({ totalUsd: opts.budgetUsd ?? 5, maxPerDecisionUsd: 0.02 });
   const timeoutMs = opts.timeoutMs ?? 2_000;
   const roster = buildRoster({
-    registry,
+    seats: registry.defaultSeats(),
     client: new OpenRouterClient({ apiKey: KEY, baseUrl: mock.url }),
     budget,
     telemetry,
@@ -102,7 +102,7 @@ describe("six AI agents on a table (mocked inference)", () => {
     expect([...sources].every((s) => s === "model" || s === "corrected")).toBe(true);
     expect(run.decisions.every((d) => d.outcome === "applied")).toBe(true);
     // All six models were asked.
-    expect(new Set(run.mock.requests.map((r) => r.model))).toEqual(new Set(registry.models.map((m) => m.id)));
+    expect(new Set(run.mock.requests.map((r) => r.model))).toEqual(new Set(registry.defaultSeats().map((m) => m.id)));
   }, 90_000);
 
   it("send each model only its own seat's cards, public information and no identities", async () => {
@@ -113,8 +113,8 @@ describe("six AI agents on a table (mocked inference)", () => {
     await run.manager.idle();
 
     const handsByNo = new Map(run.started.map((h) => [h.handNo, h]));
-    const seatOfModel = new Map(registry.models.map((m, seat) => [m.id, seat]));
-    const labels = registry.models.map((m) => m.label);
+    const seatOfModel = new Map(registry.defaultSeats().map((m, seat) => [m.id, seat]));
+    const labels = registry.defaultSeats().map((m) => m.label);
     let checked = 0;
     for (const req of run.mock.requests) {
       const text = req.body.messages.map((m) => m.content).join("\n");
@@ -131,7 +131,7 @@ describe("six AI agents on a table (mocked inference)", () => {
         for (const card of p.holeCards) expect(text).not.toMatch(new RegExp(`(?<![A-Za-z0-9])${card}(?![A-Za-z0-9])`));
       }
       // Opponents carry no names, labels or model IDs; no other agent's messages.
-      for (const other of registry.models.filter((m) => m.id !== req.model)) expect(text).not.toContain(other.id);
+      for (const other of registry.defaultSeats().filter((m) => m.id !== req.model)) expect(text).not.toContain(other.id);
       for (const label of labels) expect(text).not.toContain(label);
       expect(req.body.messages.filter((m) => m.role === "assistant")).toHaveLength(0);
       checked++;

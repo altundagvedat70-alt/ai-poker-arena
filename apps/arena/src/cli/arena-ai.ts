@@ -82,7 +82,7 @@ function apiKeyOrExit(): string {
 }
 
 function printEstimates(): void {
-  const rows = estimates(registry);
+  const rows = estimates(registry.defaultSeats());
   console.log(`Prompt size assumed: ~${rows[0]!.promptTokens} tokens (conservative). Completion cap per request: maxTokens.`);
   console.log("");
   console.log(`model                              reserve/request   worst/decision (≤3 tries, cap $${LIMITS.maxPerDecisionUsd})   typical/decision`);
@@ -149,7 +149,7 @@ async function runTable(opts: { live: boolean; hands: number; sessionCapUsd: num
     },
     info,
   );
-  const roster = buildRoster({ registry, client, budget, telemetry, timeoutMs: LIMITS.decisionTimeoutMs, dataCollection: "deny" });
+  const roster = buildRoster({ seats: registry.defaultSeats(), client, budget, telemetry, timeoutMs: LIMITS.decisionTimeoutMs, dataCollection: "deny" });
   const modelAt = (seat: number) => roster.occupants[seat]?.modelId ?? `seat ${seat}`;
   // --record: persist hands, events and AI decisions to DATABASE_URL.
   let db: ReturnType<typeof connect> | null = null;
@@ -319,7 +319,7 @@ async function smoke(): Promise<void> {
   // The smoke test has its own hard cap; spending still counts against the ledger.
   const budget = new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: LIMITS.maxPerDecisionUsd, ledgerPath: LEDGER, sessionCapUsd: sessionCapUsd(0.05) });
   const client = new OpenRouterClient({ apiKey: key, appTitle: "AI Poker Arena" });
-  const roster = buildRoster({ registry, client, budget, telemetry, timeoutMs: LIMITS.decisionTimeoutMs, dataCollection: "deny" });
+  const roster = buildRoster({ seats: registry.defaultSeats(), client, budget, telemetry, timeoutMs: LIMITS.decisionTimeoutMs, dataCollection: "deny" });
   const sampled = new Set<string>();
   const local: DecisionMaker = {
     // Seats whose model has already answered once play check/call locally (no request).
@@ -344,7 +344,7 @@ async function smoke(): Promise<void> {
   roster.occupants.forEach((occupant, seat) => actor.setSeatPolicy(seat, { refill: occupant }));
   actor.start();
   const deadline = Date.now() + 10 * 60_000;
-  while (telemetry.records.length < registry.models.length && Date.now() < deadline && actor.tableStatus !== "paused") {
+  while (telemetry.records.length < registry.defaultSeats().length && Date.now() < deadline && actor.tableStatus !== "paused") {
     await new Promise((r) => setTimeout(r, 100));
   }
   manager.stop();
@@ -414,7 +414,7 @@ async function checkModels(): Promise<void> {
 function capturedViews(seat: number, streets: string[]): AgentView[] {
   const scheduler = new FakeScheduler();
   const actor = new TableActor({ ...DEFAULT_TABLE_CONFIG, tableId: "probe", name: "probe" }, { scheduler });
-  registry.models.forEach((m, s) => actor.setSeatPolicy(s, { refill: { kind: "ai", agentId: `a${s}`, modelId: m.id, label: m.label } }));
+  registry.defaultSeats().forEach((m, s) => actor.setSeatPolicy(s, { refill: { kind: "ai", agentId: `a${s}`, modelId: m.id, label: m.label } }));
   actor.start();
   const wanted = [...streets];
   const views: AgentView[] = [];
@@ -447,9 +447,9 @@ async function reasoningProbe(): Promise<void> {
   const j = args.indexOf("--budgets");
   const budgets = (j >= 0 ? args[j + 1]! : "128,512").split(",").map(Number);
   if (!model.reasoning.supported || budgets.some((b) => !(Number.isInteger(b) && b > 0))) throw new Error("--budgets must be positive integers, for a reasoning model");
-  const seat = registry.models.indexOf(model);
+  const seat = Math.max(0, registry.defaultSeats().findIndex((m) => m.id === model.id));
   const views = capturedViews(seat, ["preflop", "flop", "turn", "river"]);
-  const configs = budgets.map((b) => ({ ...model, reasoning: { supported: true, effort: null, maxTokens: b } }));
+  const configs = budgets.map((b) => ({ ...model, reasoning: { ...model.reasoning, supported: true, effort: null, maxTokens: b } }));
   const promptTokens = Math.max(...views.map((v) => estimatePromptTokens(buildMessages(v))));
   const worst = configs.length * views.length * maxRequestCostUsd(model, promptTokens);
   const cap = sessionCapUsd(0.02);

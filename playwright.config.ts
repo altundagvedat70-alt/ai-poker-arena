@@ -49,6 +49,7 @@ export default defineConfig({
       ARENA_PRACTICE_LATENCY_MS: "40",
       ARENA_HUMAN_ACTION_MS: "15000",
       ARENA_TABLE_KEY: "e2e",
+      ARENA_CATALOG_CHECK: "off",
       ...(adminUrl && e2eDbUrl ? { E2E_ADMIN_URL: adminUrl, DATABASE_URL: e2eDbUrl } : { ARENA_PERSISTENCE: "off" }),
     },
   },

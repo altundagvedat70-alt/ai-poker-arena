@@ -264,6 +264,9 @@ export class TableActor {
    * are only reserving or claiming a seat.
    */
   setConnected(userId: string, connected: boolean): void {
+    // Sockets open and close after a session ends; a stopped table has nothing to update.
+    // (Throwing here ran inside a WebSocket event handler and crashed the process.)
+    if (this.stopped) return;
     const now = this.scheduler.now();
     if (connected) this.disconnectedSince.delete(userId);
     else if (!this.disconnectedSince.has(userId)) this.disconnectedSince.set(userId, now);

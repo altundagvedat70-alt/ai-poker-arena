@@ -74,23 +74,40 @@ export function verifyPassphrase(passphrase: string, stored: string): boolean {
 }
 
 /** Failed-login limits: per client (5 per 15 min) and overall (20 per hour). */
+const CLIENT_WINDOW_MS = 15 * 60_000;
+const CLIENT_LIMIT = 5;
+const GLOBAL_WINDOW_MS = 60 * 60_000;
+const GLOBAL_LIMIT = 20;
+
 class LoginLimiter {
   private readonly perClient = new Map<string, number[]>();
   private global: number[] = [];
-  blocked(client: string, now = Date.now()): boolean {
-    const mine = (this.perClient.get(client) ?? []).filter((t) => now - t < 15 * 60_000);
+  /** 0 when the client may try; otherwise how long until it may (the oldest counted failure expiring). */
+  retryAfterMs(client: string, now = Date.now()): number {
+    const mine = (this.perClient.get(client) ?? []).filter((t) => now - t < CLIENT_WINDOW_MS);
     this.perClient.set(client, mine);
-    this.global = this.global.filter((t) => now - t < 60 * 60_000);
-    return mine.length >= 5 || this.global.length >= 20;
+    this.global = this.global.filter((t) => now - t < GLOBAL_WINDOW_MS);
+    let wait = 0;
+    if (mine.length >= CLIENT_LIMIT) wait = Math.max(wait, mine[mine.length - CLIENT_LIMIT]! + CLIENT_WINDOW_MS - now);
+    if (this.global.length >= GLOBAL_LIMIT) wait = Math.max(wait, this.global[this.global.length - GLOBAL_LIMIT]! + GLOBAL_WINDOW_MS - now);
+    return wait;
   }
-  fail(client: string, now = Date.now()): void {
-    this.perClient.set(client, [...(this.perClient.get(client) ?? []), now]);
+  /** Records a failure; returns the client's failures in the current window. */
+  fail(client: string, now = Date.now()): number {
+    const mine = [...(this.perClient.get(client) ?? []), now];
+    this.perClient.set(client, mine);
     this.global.push(now);
+    return mine.length;
   }
   succeed(client: string): void {
     this.perClient.delete(client);
   }
 }
+
+export type OwnerLoginResult =
+  | { ok: true; token: string; identity: PlayerIdentity }
+  | { ok: false; reason: "wrong"; failures: number; limit: number }
+  | { ok: false; reason: "locked"; retryAfterMs: number };
 
 class DbStore implements Store {
   constructor(private readonly db: ArenaDb) {}
@@ -156,20 +173,20 @@ export class PlayerAuth {
   }
 
   /**
-   * Owner sign-in (owner access mode). Returns null on a wrong passphrase or
-   * when the client (or the server overall) is locked out after failures.
+   * Owner sign-in (owner access mode). Wrong passphrases count toward the
+   * client's and the server's lockout; while locked, nothing is checked.
    */
-  async ownerLogin(passphrase: unknown, client: string, ownerHash: string, ownerName: string): Promise<{ token: string; identity: PlayerIdentity } | "locked" | null> {
-    if (this.limiter.blocked(client)) return "locked";
+  async ownerLogin(passphrase: unknown, client: string, ownerHash: string, ownerName: string, now = Date.now()): Promise<OwnerLoginResult> {
+    const wait = this.limiter.retryAfterMs(client, now);
+    if (wait > 0) return { ok: false, reason: "locked", retryAfterMs: wait };
     if (typeof passphrase !== "string" || passphrase.length < 1 || passphrase.length > 512 || !verifyPassphrase(passphrase, ownerHash)) {
-      this.limiter.fail(client);
-      return null;
+      return { ok: false, reason: "wrong", failures: this.limiter.fail(client, now), limit: CLIENT_LIMIT };
     }
     this.limiter.succeed(client);
     const token = randomBytes(32).toString("base64url");
     const identity: PlayerIdentity = { sessionId: randomUUID(), userId: OWNER_USER_ID, displayName: ownerName, expiresAt: Date.now() + OWNER_SESSION_TTL_MS };
     await this.store.create(identity.userId, ownerName, identity.sessionId, hash(token), new Date(identity.expiresAt), "operator");
-    return { token, identity };
+    return { ok: true, token, identity };
   }
 
   async resolve(token: unknown): Promise<PlayerIdentity | null> {

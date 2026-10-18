@@ -116,7 +116,7 @@ describe("arena server: controls", () => {
     const spectator = await Spectator.connect(h);
     await until(() => spectator.messages.some((m) => m.type === "snapshot"));
     expect(spectator.messages.find((m) => m.type === "snapshot")).toMatchObject({ run: null, view: null });
-    expect(h.server.started).toEqual({ practice: 0, live: 0 });
+    expect(h.server.started).toEqual({ practice: 0, live: 0, probes: 0 });
   });
 
   it("never starts a live run without a fresh matching quote, the typed confirmation and a configured key", async () => {
@@ -141,7 +141,7 @@ describe("arena server: controls", () => {
     // Caps above the $5 ledger or the hand limit are rejected outright.
     expect((await api(h, "GET", "/api/quote?hands=200&maxUsd=0.25")).status).toBe(400);
     expect((await api(h, "GET", "/api/quote?hands=10&maxUsd=6")).status).toBe(400);
-    expect(h.server.started).toEqual({ practice: 0, live: 0 });
+    expect(h.server.started).toEqual({ practice: 0, live: 0, probes: 0 });
     expect((await api(h, "GET", "/api/state", undefined, null)).body.run).toBeNull();
   });
 
@@ -181,7 +181,7 @@ describe("arena server: controls", () => {
     expect(session.runInfo.finishReason).toBe("stopped by operator");
     expect(session.statusSnapshot()).toMatchObject({ state: "stopped", chips: { allBalanced: true, integrityViolations: 0 } });
     expect((await api(h, "POST", "/api/control/resume")).status).toBe(409);
-    expect(h.server.started).toEqual({ practice: 1, live: 0 });
+    expect(h.server.started).toEqual({ practice: 1, live: 0, probes: 0 });
   }, 60_000);
 });
 

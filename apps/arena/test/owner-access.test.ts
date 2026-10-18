@@ -6,7 +6,8 @@ import WebSocket from "ws";
 import { ModelRegistry } from "@arena/ai";
 import { ServerMessageSchema, type ServerMessage } from "@arena/protocol";
 import { ArenaServer } from "../src/server/ArenaServer";
-import { hashPassphrase, verifyPassphrase } from "../src/server/players";
+import { maskClient } from "../src/server/ArenaServer";
+import { PlayerAuth, hashPassphrase, verifyPassphrase } from "../src/server/players";
 
 /*
  * Deployment access control: owner-only mode. Nothing (not even spectating)
@@ -82,8 +83,17 @@ describe("owner-only access", () => {
 
   it("locks out a client after 5 failures (even with the right passphrase) and everyone after 20", async () => {
     const a = await ownerArena();
-    for (let i = 0; i < 5; i++) expect((await a.internal("owner-login", { passphrase: "wrong", client: "203.0.113.9" })).status).toBe(401);
-    expect((await a.internal("owner-login", { passphrase: PASS, client: "203.0.113.9" })).status).toBe(429);
+    for (let i = 0; i < 5; i++) {
+      const r = await a.internal("owner-login", { passphrase: "wrong", client: "203.0.113.9" });
+      expect(r.status).toBe(401);
+      expect(r.body.attemptsLeft).toBe(4 - i);
+    }
+    const locked = await a.internal("owner-login", { passphrase: PASS, client: "203.0.113.9" });
+    expect(locked.status).toBe(429);
+    // The lockout says when it ends: 15 minutes after the oldest counted failure.
+    expect(Number(locked.body.retryAfterSeconds)).toBeGreaterThan(14 * 60);
+    expect(Number(locked.body.retryAfterSeconds)).toBeLessThanOrEqual(15 * 60);
+    expect(locked.body).not.toHaveProperty("token");
     // Another client still gets in.
     expect((await a.internal("owner-login", { passphrase: PASS, client: "198.51.100.1" })).status).toBe(200);
     // Spread failures over many addresses: the global limit stops them.
@@ -106,5 +116,40 @@ describe("owner-only access", () => {
     expect(c.messages.map((m) => m.type)).toEqual(expect.arrayContaining(["command_result", "hello", "snapshot", "you"]));
     expect(c.messages.find((m) => m.type === "you")).toMatchObject({ displayName: "Owner" });
     expect(c.closed()).toBeNull();
+  });
+
+  it("a lockout ends when the oldest counted failure leaves the window; success clears the client's count", async () => {
+    const auth = new PlayerAuth(undefined);
+    const t0 = 1_000_000_000_000;
+    for (let i = 0; i < 5; i++) expect(await auth.ownerLogin("wrong", "a", HASH, "Owner", t0 + i * 60_000)).toMatchObject({ ok: false, reason: "wrong", failures: i + 1 });
+    // Locked: even the right passphrase is not checked.
+    expect(await auth.ownerLogin(PASS, "a", HASH, "Owner", t0 + 5 * 60_000)).toEqual({ ok: false, reason: "locked", retryAfterMs: 10 * 60_000 });
+    // 15 minutes after the first failure, one slot frees and the right passphrase works.
+    expect(await auth.ownerLogin(PASS, "a", HASH, "Owner", t0 + 15 * 60_000)).toMatchObject({ ok: true });
+    expect(await auth.ownerLogin("wrong", "a", HASH, "Owner", t0 + 15 * 60_000 + 1)).toMatchObject({ reason: "wrong", failures: 1 });
+  });
+
+  it("logs sign-in outcomes without the passphrase and with the client address masked", async () => {
+    expect(maskClient("203.0.113.9")).toBe("203.0.113.x");
+    expect(maskClient("2001:db8:1234:5678::1")).toBe("2001:db8:12…");
+    expect(maskClient("unknown")).toBe("unknown");
+    const lines: string[] = [];
+    const spy = (...args: unknown[]) => void lines.push(args.map(String).join(" "));
+    const [log, warn] = [console.log, console.warn];
+    console.log = spy;
+    console.warn = spy;
+    try {
+      const a = await ownerArena();
+      await a.internal("owner-login", { passphrase: "a wrong passphrase", client: "198.51.100.23" });
+      await a.internal("owner-login", { passphrase: PASS, client: "198.51.100.23" });
+    } finally {
+      console.log = log;
+      console.warn = warn;
+    }
+    const auth = lines.filter((l) => l.startsWith("owner login:"));
+    expect(auth).toEqual(["owner login: wrong passphrase (198.51.100.x, 1/5 in 15 min)", "owner login: signed in (198.51.100.x)"]);
+    expect(lines.join("\n")).not.toContain(PASS);
+    expect(lines.join("\n")).not.toContain("a wrong passphrase");
+    expect(lines.join("\n")).not.toContain("198.51.100.23");
   });
 });

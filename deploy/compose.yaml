@@ -45,11 +45,13 @@ services:
       ARENA_ACCESS_MODE: owner
       ARENA_OWNER_PASSPHRASE_HASH: ${ARENA_OWNER_PASSPHRASE_HASH:?set ARENA_OWNER_PASSPHRASE_HASH}
       ARENA_OWNER_NAME: ${ARENA_OWNER_NAME:-Owner}
-      # Optional. Without a key, live (paid) runs are impossible; practice always works.
-      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      # The OpenRouter key is a file the owner writes with bin/set-openrouter-key.sh (never an env var, never in Git).
+      # Re-read on each use: adding, rotating or removing it needs no restart. Without it, practice only.
+      OPENROUTER_API_KEY_FILE: /run/arena-secrets/openrouter_api_key
       ARENA_DISABLE_LIVE: ${ARENA_DISABLE_LIVE:-0}
     volumes:
-      - arena_state:/app/.arena # budget ledger (spending across restarts) and run status files
+      - arena_state:/app/.arena # budget ledger (spending across restarts), lineup fallback and run status files
+      - ${SECRETS_DIR:-/opt/ai-poker-arena/shared/secrets}:/run/arena-secrets:ro
     networks: [internal, egress]
     deploy:
       resources:

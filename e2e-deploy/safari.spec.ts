@@ -27,7 +27,8 @@ test("owner-only: everything redirects to login; a wrong passphrase is refused; 
   await page.screenshot({ path: join(SHOTS, "deploy-safari-login.png") });
   await page.getByTestId("owner-passphrase").fill("not the passphrase");
   await page.getByTestId("owner-submit").click();
-  await expect(page.locator(".dialog__error")).toContainText(/wrong passphrase/);
+  // A wrong passphrase says how many tries are left before the 15-minute pause.
+  await expect(page.getByTestId("owner-error")).toContainText(/Wrong passphrase\. \d attempts? left before a 15-minute pause\./);
   await login(page);
   const cookie = (await context.cookies()).find((c) => c.name === "arena_session");
   expect(cookie).toMatchObject({ httpOnly: true, sameSite: "Strict" });
@@ -95,3 +96,31 @@ test("play on an iPhone: start practice, take a seat, private cards, bet sizing,
   await page.getByTestId("stop").tap();
   await expect(page.getByTestId("phase")).toHaveText(/finished/, { timeout: 90_000 });
 });
+
+test("Models on an iPhone: choose the Frontier preset, see estimates, save, and restore Budget", async ({ page }) => {
+  await login(page);
+  await page.getByTestId("models").click();
+  await expect(page.getByTestId("models-dialog")).toBeVisible();
+  // Start from Budget (the lineup is stored server-side and may be left from an earlier run).
+  await expect(page.getByTestId("seat-model-0")).toBeVisible();
+  await page.getByTestId("preset-budget").click();
+  if (await page.getByTestId("models-save").isEnabled()) await page.getByTestId("models-save").click();
+  await expect(page.getByTestId("models-save")).toBeDisabled();
+  await page.getByTestId("preset-frontier").click();
+  await expect(page.getByTestId("seat-model-1")).toHaveValue("anthropic/claude-fable-5.1");
+  await expect(page.getByTestId("lineup-estimate")).toContainText("per hand");
+  const fits = await page.evaluate(() => {
+    const d = document.querySelector<HTMLElement>("[data-testid=models-dialog]")!;
+    return d.scrollWidth <= d.clientWidth && d.getBoundingClientRect().right <= window.innerWidth;
+  });
+  expect(fits).toBe(true);
+  await page.screenshot({ path: join(SHOTS, "deploy-safari-models.png") });
+  await page.getByTestId("models-save").click();
+  await expect(page.getByText(/AI lineup saved/)).toBeVisible();
+  // The dialog stays open after saving (seat checks need a saved lineup).
+  await expect(page.getByTestId("models-save")).toBeDisabled();
+  await page.getByTestId("preset-budget").click();
+  await page.getByTestId("models-save").click();
+  await expect(page.getByTestId("seat-model-0")).toHaveValue("openai/gpt-6-luna");
+});
+

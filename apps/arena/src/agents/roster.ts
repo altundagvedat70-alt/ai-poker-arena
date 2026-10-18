@@ -1,8 +1,9 @@
-import { PokerAgent, type AgentTelemetry, type BudgetManager, type ModelRegistry, type OpenRouterClient } from "@arena/ai";
+import { PokerAgent, type AgentTelemetry, type BudgetManager, type ModelConfig, type OpenRouterClient } from "@arena/ai";
 import type { OccupantSpec } from "../table/types";
 
 export interface RosterOptions {
-  registry: ModelRegistry;
+  /** Seat i plays seats[i] (with its lineup settings applied). */
+  seats: readonly ModelConfig[];
   client: OpenRouterClient;
   budget: BudgetManager;
   telemetry: AgentTelemetry;
@@ -11,28 +12,29 @@ export interface RosterOptions {
 }
 
 export interface Roster {
-  /** Seat i holds the i-th configured model. */
+  /** Seat i holds seats[i]. */
   occupants: Extract<OccupantSpec, { kind: "ai" }>[];
   agents: Map<string, PokerAgent>;
   agentFor(occupant: Extract<OccupantSpec, { kind: "ai" }>): PokerAgent;
 }
 
 /**
- * One PokerAgent per configured model, each with its own model ID and no
- * shared conversation state. They share only the HTTP client, the budget
- * and telemetry, none of which carry game information between agents.
+ * One PokerAgent per seat, each with its own model ID and no shared
+ * conversation state. They share only the HTTP client, the budget and
+ * telemetry, none of which carry game information between agents. Agent IDs
+ * are per seat, so two seats may play the same model or family.
  */
 export function buildRoster(o: RosterOptions): Roster {
-  const occupants = o.registry.models.map((m) => ({
+  const occupants = o.seats.map((m, seat) => ({
     kind: "ai" as const,
-    agentId: `agent-${m.family.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
+    agentId: `agent-s${seat}-${m.family.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
     modelId: m.id,
     label: m.label,
   }));
   const agents = new Map(
-    occupants.map((occ) => [
+    occupants.map((occ, seat) => [
       occ.agentId,
-      new PokerAgent(occ.agentId, o.registry.get(occ.modelId), {
+      new PokerAgent(occ.agentId, o.seats[seat]!, {
         client: o.client,
         budget: o.budget,
         telemetry: o.telemetry,

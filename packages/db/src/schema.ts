@@ -285,3 +285,14 @@ export const playerSessions = pgTable(
   },
   (t) => [uniqueIndex("player_sessions_token_idx").on(t.tokenHash), index("player_sessions_user_idx").on(t.userId)],
 );
+
+/**
+ * The owner's AI lineup per table key (models, reasoning effort, output
+ * budget, decision timeout, per-decision cap). Each run takes a frozen copy
+ * when it starts; editing this changes only later runs.
+ */
+export const lineupSettings = pgTable("lineup_settings", {
+  tableKey: text("table_key").primaryKey(),
+  settings: jsonb("settings").notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+});

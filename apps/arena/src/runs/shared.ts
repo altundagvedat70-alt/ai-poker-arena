@@ -1,4 +1,4 @@
-import { OpenRouterClient, buildMessages, estimatePromptTokens, maxRequestCostUsd, type ModelRegistry } from "@arena/ai";
+import { OpenRouterClient, buildMessages, estimatePromptTokens, maxRequestCostUsd, type ModelConfig } from "@arena/ai";
 import { projectForAgent } from "@arena/projector";
 import type { AgentView } from "@arena/protocol";
 import { TableActor } from "../table/TableActor";
@@ -18,32 +18,45 @@ export const MAX_ATTEMPTS = 3;
 export const DECISIONS_PER_HAND = 11;
 
 /** A representative decision prompt: a dealt hand from a local table, no network. */
-export function sampleView(registry: ModelRegistry): AgentView {
+export function sampleView(seats: readonly ModelConfig[]): AgentView {
   const scheduler = new FakeScheduler();
   const actor = new TableActor({ ...DEFAULT_TABLE_CONFIG, tableId: "estimate", name: "estimate" }, { scheduler });
-  registry.models.forEach((m, seat) => actor.setSeatPolicy(seat, { refill: { kind: "ai", agentId: `a${seat}`, modelId: m.id, label: m.label } }));
+  seats.forEach((m, seat) => actor.setSeatPolicy(seat, { refill: { kind: "ai", agentId: `a${seat}`, modelId: m.id, label: m.label } }));
   actor.start();
   const view = projectForAgent(actor.projectionSource(), actor.openTurn!.seat);
   actor.stop();
   return view;
 }
 
-export function estimates(registry: ModelRegistry) {
-  const messages = buildMessages(sampleView(registry));
-  // Late-street prompts carry more history; assume twice the preflop length.
-  const promptTokens = estimatePromptTokens(messages) * 2;
-  return registry.models.map((m) => {
+/** The conservative prompt size used for cost checks: twice a preflop prompt (later streets carry more history). */
+export function estimatePromptSize(seats: readonly ModelConfig[]): number {
+  return estimatePromptTokens(buildMessages(sampleView(seats))) * 2;
+}
+
+export interface SeatEstimate {
+  model: ModelConfig;
+  promptTokens: number;
+  /** The most one request can cost. */
+  perRequest: number;
+  /** The most one decision can cost: every attempt, within the per-decision cap. */
+  perDecisionWorst: number;
+  /** A typical decision: the prompt plus ~300 completion tokens (JSON + modest reasoning). */
+  typical: number;
+}
+
+export function estimates(seats: readonly ModelConfig[], maxPerDecisionUsd: number = LIMITS.maxPerDecisionUsd): SeatEstimate[] {
+  const promptTokens = estimatePromptSize(seats);
+  return seats.map((m) => {
     const perRequest = maxRequestCostUsd(m, promptTokens);
-    // Typical: the prompt plus ~300 completion tokens (JSON + modest reasoning).
-    const typical = promptTokens * m.pricing.prompt + Math.min(300, m.maxTokens) * m.pricing.completion;
-    // The budget caps a whole decision (all attempts) at maxPerDecisionUsd.
-    return { model: m, promptTokens, perRequest, perDecisionWorst: Math.min(perRequest * MAX_ATTEMPTS, LIMITS.maxPerDecisionUsd), typical };
+    const completion = Math.max(m.pricing.completion, m.pricing.internalReasoning ?? 0);
+    const typical = promptTokens * m.pricing.prompt + Math.min(300, m.maxTokens) * completion;
+    return { model: m, promptTokens, perRequest, perDecisionWorst: Math.min(perRequest * MAX_ATTEMPTS, maxPerDecisionUsd), typical };
   });
 }
 
-/** Typical and worst-case cost of a table run of `hands` hands. */
-export function runEstimate(registry: ModelRegistry, hands: number): { typicalUsd: number; worstCaseUsd: number } {
-  const rows = estimates(registry);
+/** Typical and worst-case cost of a table run of `hands` hands (AI seats share the table's decisions evenly). */
+export function runEstimate(seats: readonly ModelConfig[], hands: number, maxPerDecisionUsd: number = LIMITS.maxPerDecisionUsd): { typicalUsd: number; worstCaseUsd: number } {
+  const rows = estimates(seats, maxPerDecisionUsd);
   const perDecisionTypical = rows.reduce((a, r) => a + r.typical, 0) / rows.length;
   const perDecisionWorst = rows.reduce((a, r) => a + r.perDecisionWorst, 0) / rows.length;
   return { typicalUsd: perDecisionTypical * DECISIONS_PER_HAND * hands, worstCaseUsd: perDecisionWorst * DECISIONS_PER_HAND * hands };

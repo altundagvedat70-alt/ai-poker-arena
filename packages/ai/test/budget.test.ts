@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { BudgetManager, ModelRegistry, estimatePromptTokens, maxRequestCostUsd } from "../src";
+import { BudgetManager, ModelRegistry, applySeatSetting, estimatePromptTokens, maxRequestCostUsd } from "../src";
 import models from "../../../config/models.json";
 
 describe("BudgetManager", () => {
@@ -119,11 +119,15 @@ describe("BudgetManager", () => {
     }
   });
 
-  it("every configured model's worst-case decision fits the $0.02 cap", () => {
+  it("every preset seat's worst-case request fits that preset's per-decision cap (Budget: the original $0.02)", () => {
     const registry = ModelRegistry.fromJson(models);
     const promptTokens = estimatePromptTokens([{ content: "x".repeat(4_000) }, { content: "x".repeat(2_000) }]);
-    for (const m of registry.models) {
-      expect(maxRequestCostUsd(m, promptTokens), m.id).toBeLessThan(0.02);
+    expect(registry.presets.budget!.maxPerDecisionUsd).toBe(0.02);
+    for (const [name, preset] of Object.entries(registry.presets)) {
+      for (const seat of preset.seats) {
+        const m = applySeatSetting(registry.get(seat.modelId), seat);
+        expect(maxRequestCostUsd(m, promptTokens), `${name}: ${m.id}`).toBeLessThan(preset.maxPerDecisionUsd);
+      }
     }
   });
 });

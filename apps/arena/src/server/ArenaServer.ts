@@ -1,7 +1,8 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { dirname, join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
-import { BudgetManager, type ModelRegistry } from "@arena/ai";
+import { BudgetManager, type CatalogEntry, type ModelRegistry } from "@arena/ai";
 import type { ArenaDb } from "@arena/db";
 import {
   ClientMessageSchema,
@@ -15,6 +16,8 @@ import {
   type StartRequest,
 } from "@arena/protocol";
 import { LIMITS, runEstimate } from "../runs/shared";
+import { LineupService } from "./lineup";
+import { probeModel, PROBE_CONFIRMATION_PHRASE } from "./probe";
 import { ArenaSession } from "./ArenaSession";
 import { handDetail, listHands } from "./history";
 import type { TableLease } from "./ownership";
@@ -34,6 +37,11 @@ import { SpectatorHub } from "./SpectatorHub";
  *   GET  /api/quote?hands=&maxUsd=   operator: live cost estimate and a single-use quote id
  *   POST /api/control/start          operator: start a practice or live run
  *   POST /api/control/pause|resume|stop  operator: at the next hand boundary
+ *   GET  /api/lineup                 operator: models, presets, the saved AI lineup and its estimate
+ *   POST /api/lineup                 operator: save the AI lineup (applies to the next run)
+ *   POST /api/lineup/evaluate        operator: estimate and check unsaved lineup settings (saves nothing)
+ *   POST /api/lineup/catalog         operator: re-check the OpenRouter catalog now (public, free)
+ *   POST /api/control/probe          operator: one decision from one model on a sample hand (live: billable, confirmed)
  *
  * Operator routes need `Authorization: Bearer <ARENA_OPERATOR_TOKEN>`. The web
  * app's server holds that token and proxies; browsers never see it. Without a
@@ -68,6 +76,10 @@ export interface ArenaServerOptions {
    * "owner" (deployment): one owner passphrase; even watching needs the owner's session.
    */
   access?: { mode: "open" } | { mode: "owner"; ownerPassphraseHash: string; ownerName: string };
+  /** The table key the lineup is stored under (defaults to the lease key, then "default"). */
+  tableKey?: string;
+  /** OpenRouter's public catalog, for availability and price checks. Omitted or null: no checks (tests). */
+  fetchCatalog?: (() => Promise<CatalogEntry[]>) | null;
 }
 
 const MAX_HUMANS = 1;
@@ -82,12 +94,13 @@ const RATE_ABUSE = 200;
 export class ArenaServer {
   readonly hub: SpectatorHub;
   private session: ArenaSession | null = null;
-  private readonly quotes = new Map<string, { hands: number; maxUsd: number; expiresAt: number }>();
+  private readonly quotes = new Map<string, { hands: number; maxUsd: number; expiresAt: number; lineupHash: string }>();
+  private lineupService: LineupService | null = null;
   private http: Server | null = null;
   private wss: WebSocketServer | null = null;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
   /** Sessions started, by mode (tests assert nothing billable starts unasked). */
-  readonly started = { practice: 0, live: 0 };
+  readonly started = { practice: 0, live: 0, probes: 0 };
   readonly players: PlayerAuth;
   /** Authenticated player connections. */
   private readonly playerSockets = new Map<WebSocket, PlayerIdentity>();
@@ -107,7 +120,21 @@ export class ArenaServer {
     return this.session;
   }
 
+  /** The owner's AI lineup (created on listen). */
+  get lineups(): LineupService {
+    if (!this.lineupService) throw new Error("the arena server is not listening");
+    return this.lineupService;
+  }
+
   async listen(port: number, host = "127.0.0.1"): Promise<{ port: number }> {
+    this.lineupService = await LineupService.create({
+      registry: this.o.registry,
+      ...(this.o.db ? { db: this.o.db } : {}),
+      ...(this.o.lease ? { lease: this.o.lease } : {}),
+      tableKey: this.o.tableKey ?? this.o.lease?.key ?? "default",
+      filePath: join(dirname(this.o.ledgerPath), "lineup.json"),
+      fetchCatalog: this.o.fetchCatalog ?? null,
+    });
     this.http = createServer((req, res) => {
       this.route(req, res).catch((error: unknown) => {
         console.error(`request failed: ${(error as Error).name}`);
@@ -418,7 +445,8 @@ export class ArenaServer {
         seq: this.hub.lastSeq,
       });
     }
-    if (!path.startsWith("/api/quote") && !path.startsWith("/api/control/") && !path.startsWith("/api/internal/")) return this.json(res, 404, { error: "not found" });
+    if (!path.startsWith("/api/quote") && !path.startsWith("/api/control/") && !path.startsWith("/api/internal/") && !path.startsWith("/api/lineup"))
+      return this.json(res, 404, { error: "not found" });
     if (!this.authorized(req)) return this.json(res, 403, { error: "operator token required" });
 
     // Player identity, for the web server only (it holds the token; browsers never reach these).
@@ -430,8 +458,19 @@ export class ArenaServer {
           if (access?.mode !== "owner") return this.json(res, 404, { error: "owner access is not enabled" });
           const client = typeof (body as { client?: unknown } | null)?.client === "string" ? String((body as { client: string }).client).slice(0, 64) : "unknown";
           const r = await this.players.ownerLogin((body as { passphrase?: unknown } | null)?.passphrase, client, access.ownerPassphraseHash, access.ownerName);
-          if (r === "locked") return this.json(res, 429, { error: "too many attempts; try again later" });
-          if (!r) return this.json(res, 401, { error: "wrong passphrase" });
+          // Outcome only: never the passphrase, and the client address masked.
+          const who = maskClient(client);
+          if (!r.ok && r.reason === "locked") {
+            const retryAfterSeconds = Math.ceil(r.retryAfterMs / 1000);
+            console.warn(`owner login: locked out (${who}, retry in ${retryAfterSeconds}s)`);
+            res.setHeader("retry-after", String(retryAfterSeconds));
+            return this.json(res, 429, { error: "too many attempts", retryAfterSeconds });
+          }
+          if (!r.ok) {
+            console.warn(`owner login: wrong passphrase (${who}, ${r.failures}/${r.limit} in 15 min)`);
+            return this.json(res, 401, { error: "wrong passphrase", attemptsLeft: Math.max(0, r.limit - r.failures) });
+          }
+          console.log(`owner login: signed in (${who})`);
           return this.json(res, 200, { token: r.token, displayName: r.identity.displayName, expiresAt: r.identity.expiresAt });
         }
         case "/api/internal/players": {
@@ -459,6 +498,26 @@ export class ArenaServer {
       }
     }
 
+    if (path === "/api/lineup" || path === "/api/lineup/catalog" || path === "/api/lineup/evaluate") {
+      const active = Boolean(this.session && !this.session.finished);
+      if (req.method === "GET" && path === "/api/lineup") return this.json(res, 200, await this.lineups.state(active));
+      if (req.method === "POST" && path === "/api/lineup/catalog") {
+        await this.lineups.refreshCatalog(true);
+        return this.json(res, 200, await this.lineups.state(active));
+      }
+      if (req.method === "POST" && path === "/api/lineup/evaluate") {
+        const body = (await readJson(req)) as { settings?: unknown } | null;
+        return this.json(res, 200, this.lineups.evaluate(body?.settings));
+      }
+      if (req.method === "POST" && path === "/api/lineup") {
+        const body = (await readJson(req)) as { settings?: unknown } | null;
+        const r = await this.lineups.save(body?.settings);
+        if (!r.ok) return this.json(res, r.status, { error: r.error, ...(r.evaluation ? { evaluation: r.evaluation } : {}) });
+        return this.json(res, 200, { ...r.state, runActive: active });
+      }
+      return this.json(res, 405, { error: "method not allowed" });
+    }
+
     if (req.method === "GET" && path === "/api/quote") {
       const hands = Number(url.searchParams.get("hands"));
       const maxUsd = Number(url.searchParams.get("maxUsd"));
@@ -468,6 +527,7 @@ export class ArenaServer {
     }
     if (req.method !== "POST") return this.json(res, 405, { error: "method not allowed" });
     const action = path.slice("/api/control/".length);
+    if (action === "probe") return this.probe(res, await readJson(req));
     if (action === "start") {
       const body = await readJson(req);
       const parsed = StartRequestSchema.safeParse(body);
@@ -489,21 +549,27 @@ export class ArenaServer {
   private quote(hands: number, maxUsd: number): Quote {
     const now = Date.now();
     for (const [id, q] of this.quotes) if (q.expiresAt < now) this.quotes.delete(id);
+    const resolved = this.lineups.resolve();
+    const lineup = this.lineups.frozen();
+    const evaluation = this.lineups.evaluate();
     const quoteId = randomUUID();
     const expiresAt = now + QUOTE_TTL_MS;
-    this.quotes.set(quoteId, { hands, maxUsd, expiresAt });
+    this.quotes.set(quoteId, { hands, maxUsd, expiresAt, lineupHash: lineup.hash });
     const ledger = this.ledger().snapshot();
-    const estimate = runEstimate(this.o.registry, hands);
+    const estimate = runEstimate(lineup.seats, hands, lineup.maxPerDecisionUsd);
     return {
       quoteId,
       hands,
       maxUsd,
       expiresAt,
       keyConfigured: Boolean(this.o.apiKey()),
-      estimate: { typicalUsd: round(estimate.typicalUsd), worstCaseUsd: round(estimate.worstCaseUsd), perDecisionCapUsd: LIMITS.maxPerDecisionUsd },
+      estimate: { typicalUsd: round(estimate.typicalUsd), worstCaseUsd: round(estimate.worstCaseUsd), perDecisionCapUsd: lineup.maxPerDecisionUsd },
       ledger: { spentUsd: round(ledger.spentUsd), totalUsd: ledger.totalUsd, remainingUsd: round(ledger.remainingUsd) },
+      lineup: { hash: lineup.hash, preset: lineup.settings.preset, decisionTimeoutMs: lineup.decisionTimeoutMs, seats: evaluation.seats },
+      liveReady: resolved.lineup !== null && resolved.liveReady,
+      issues: resolved.issues.map((i) => (i.seat === null ? i.message : `Seat ${i.seat + 1}: ${i.message}`)),
       notice:
-        "Live runs call six OpenRouter models and are billed to your key. The session cap stops new requests; application-side budgeting cannot guarantee an exact provider billing ceiling.",
+        "Live runs call the six OpenRouter models in this lineup and are billed to your key. The session cap stops new requests; application-side budgeting cannot guarantee an exact provider billing ceiling.",
     };
   }
 
@@ -523,10 +589,14 @@ export class ArenaServer {
     if (this.session && !this.session.finished) return this.json(res, 409, { error: "a run is already active; stop it first" });
     let apiKey: string | undefined;
     let maxUsd: number;
+    // The lineup is frozen here: later edits apply to the next run only.
+    const lineup = this.lineups.frozen();
     if (request.mode === "live") {
       const quote = this.quotes.get(request.quoteId);
       if (!quote || quote.expiresAt < Date.now()) return this.json(res, 409, { error: "the quote is missing or expired; request a new one" });
       if (quote.hands !== request.hands || quote.maxUsd !== request.maxUsd) return this.json(res, 409, { error: "the settings differ from the quote; request a new one" });
+      if (quote.lineupHash !== lineup.hash) return this.json(res, 409, { error: "the AI lineup changed since the quote; request a new one" });
+      if (!this.lineups.resolve().liveReady) return this.json(res, 409, { error: "this lineup cannot be played live (see the Models screen)" });
       this.quotes.delete(request.quoteId); // single use
       apiKey = this.o.apiKey();
       if (!apiKey) return this.json(res, 409, { error: "OPENROUTER_API_KEY is not configured on the arena server" });
@@ -545,7 +615,7 @@ export class ArenaServer {
         mode: request.mode,
         hands: request.hands,
         sessionCapUsd: maxUsd,
-        registry: this.o.registry,
+        lineup,
         ledgerPath: this.o.ledgerPath,
         ...(apiKey ? { apiKey } : {}),
         ...(this.o.statusDir ? { statusDir: this.o.statusDir } : {}),
@@ -573,6 +643,36 @@ export class ArenaServer {
     session.start();
     this.pushAllPlayers();
     this.json(res, 200, { run: session.runInfo });
+  }
+
+  /** One decision from one model on a sample hand: does it return a legal action? Practice uses the mock. */
+  private async probe(res: ServerResponse, body: unknown): Promise<void> {
+    const b = (body ?? {}) as { mode?: unknown; seat?: unknown; confirmation?: unknown };
+    const mode = b.mode === "live" ? "live" : b.mode === "practice" ? "practice" : null;
+    const seat = typeof b.seat === "number" && Number.isInteger(b.seat) && b.seat >= 0 && b.seat < 6 ? b.seat : null;
+    if (!mode || seat === null) return this.json(res, 400, { error: "probe needs mode (practice or live) and seat (0-5)" });
+    if (this.session && !this.session.finished) return this.json(res, 409, { error: "a run is active; check models between runs" });
+    const resolved = this.lineups.resolve();
+    if (!resolved.lineup) return this.json(res, 409, { error: "the saved lineup is invalid" });
+    let apiKey: string | undefined;
+    if (mode === "live") {
+      if (b.confirmation !== PROBE_CONFIRMATION_PHRASE) return this.json(res, 400, { error: `a live model check needs the confirmation "${PROBE_CONFIRMATION_PHRASE}"` });
+      apiKey = this.o.apiKey();
+      if (!apiKey) return this.json(res, 409, { error: "OPENROUTER_API_KEY is not configured on the arena server" });
+      const issue = resolved.issues.find((i) => i.seat === seat && i.level === "warning" && /practice only/.test(i.message));
+      if (issue) return this.json(res, 409, { error: issue.message });
+    }
+    const result = await probeModel({
+      model: resolved.lineup.seats[seat]!,
+      mode,
+      ...(apiKey ? { apiKey } : {}),
+      ledgerPath: this.o.ledgerPath,
+      maxPerDecisionUsd: resolved.lineup.maxPerDecisionUsd,
+      timeoutMs: resolved.lineup.decisionTimeoutMs,
+      seats: resolved.lineup.seats,
+    });
+    if (mode === "live") this.started.probes++;
+    return this.json(res, 200, result);
   }
 
   private ledger(): BudgetManager {
@@ -611,4 +711,11 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
   } catch {
     return null;
   }
+}
+
+/** An IPv4 address with its last part hidden (or the first half of anything else), for logs. */
+export function maskClient(client: string): string {
+  const v4 = /^(\d+\.\d+\.\d+)\.\d+$/.exec(client);
+  if (v4) return `${v4[1]}.x`;
+  return client.length > 8 ? `${client.slice(0, Math.ceil(client.length / 2))}…` : "unknown";
 }

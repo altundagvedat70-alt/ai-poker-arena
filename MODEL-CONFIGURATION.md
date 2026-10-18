@@ -1,6 +1,8 @@
 # Model Configuration
 
-The configuration lives in [`config/models.json`](config/models.json). Seat *i* plays the *i*-th model.
+The configuration lives in [`config/models.json`](config/models.json). It lists every model the owner may seat, plus named presets.
+
+The owner picks the lineup (one model per seat, with reasoning effort and output budget) on the **Models** screen. The default lineup is the **Budget** preset: the six models below, seat *i* playing the *i*-th. See *Choosable models and presets* at the end.
 
 Models are chosen deliberately and **never substituted silently**:
 
@@ -89,3 +91,50 @@ pnpm arena:ai models
 ```
 
 The check compares every configured model with the live catalog. It reports a missing model, a deprecation, or a price above the configured one, and **never edits the configuration**. To change a model, edit `config/models.json` and this document together.
+
+## Choosable models and presets (2026-10-18)
+
+Added from `GET https://openrouter.ai/api/v1/models` and per-model `/endpoints` on **2026-10-18**. All IDs are exact catalog IDs (no `~…-latest` aliases, no `:batch`). Every model lists `response_format`, `structured_outputs` and `reasoning`, and is up on all of its providers. Prices are USD per 1M tokens.
+
+| Tier | Model | Exact ID | Input / output | Reasoning (catalog) |
+|---|---|---|---|---|
+| Balanced | Claude Sonnet 5.5 | `anthropic/claude-sonnet-5.5` | $2 / $10 | mandatory; low…max; default high |
+| Balanced | GPT-6 Sol | `openai/gpt-6-sol` | $2 / $10 (above 272k-token prompts: $4 / $15) | optional; none…max; default medium |
+| Balanced | GPT-6.1 Sol | `openai/gpt-6.1-sol` | $2 / $10 (above 272k-token prompts: $4 / $15) | mandatory; low…max; default medium |
+| Balanced | Gemini 4 Argon | `google/gemini-4-argon` | $2 / $10 (reasoning $10) | mandatory; low, medium, high; default medium |
+| Frontier | Claude Opus 5.5 | `anthropic/claude-opus-5.5` | $4 / $20 | mandatory; low…max; default high |
+| Frontier | Claude Fable 5.1 | `anthropic/claude-fable-5.1` | $10 / $50 | mandatory; low…max; default high |
+| Frontier | GPT-6 Astra | `openai/gpt-6-astra` | $10 / $50 (above 272k-token prompts: $20 / $75) | mandatory; low…max; default medium |
+
+New models default to **effort low** and **2048 max output tokens**. Reasoning tokens count toward that budget. The owner can choose:
+- any effort the catalog lists for the model (`none` only where reasoning is optional);
+- max output tokens from 256 to 4096 (1024 for Llama 4 Maverick).
+
+**Latency:** the catalog publishes no latency figures, so none are claimed. The Models screen shows two things:
+- the median and p90 from this arena's own recorded **live** decisions (practice decisions are excluded);
+- a note derived from the catalog: models that always reason are slower, more so at higher effort.
+
+**Catalog check.** The arena re-reads the public catalog (free, no key; cached for 10 minutes). A model that is missing, deprecated or lacks a required parameter is practice-only. If a price rose, estimates and budget reservations use the higher price.
+
+### Presets
+
+| Preset | Seats | Timeout | Per-decision cap |
+|---|---|---|---|
+| Budget (default) | GPT-6 Luna, Claude Haiku 5.5, Gemini 3.1 Flash Lite, DeepSeek V4 Flash, Qwen3.8 Flash, Llama 4 Maverick | 30 s | $0.02 |
+| Balanced | Claude Sonnet 5.5, GPT-6 Sol, Gemini 4 Argon (effort low), Claude Haiku 5.5, DeepSeek V4 Flash, GPT-6 Luna | 45 s | $0.05 |
+| Frontier | Claude Opus 5.5, Claude Fable 5.1, GPT-6 Astra, GPT-6.1 Sol, Gemini 4 Argon, Claude Sonnet 5.5 (all effort low) | 60 s | $0.15 |
+
+**Cost check.** In every preset, each seat's worst-case single request (a deliberately large ~2,000-token prompt plus every output token at the highest price) stays below the preset's per-decision cap. The test `packages/ai/test/budget.test.ts` enforces this.
+
+**Owner-editable limits:**
+- decision timeout: 10 to 90 s;
+- per-decision cap: $0.005 to $0.25.
+
+A seat whose single request could exceed the cap is practice-only. Every live game still needs a quote bound to the lineup's hash, a session cap within the $5 ledger, and the typed confirmation.
+
+### Model check
+
+The Models screen can run **one** decision for one seat on a sample hand, through the same agent, validator and information check as a game:
+- **practice:** the local mock; free;
+- **live:** billed to the key. It needs the typed phrase `RUN MODEL CHECK`, is capped at the per-decision cap and is recorded in the ledger. It is never run automatically.
+

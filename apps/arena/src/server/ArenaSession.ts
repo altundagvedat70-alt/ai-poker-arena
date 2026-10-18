@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { AgentTelemetry, BudgetManager, type AgentDecision, type ModelConfig, type ModelRegistry } from "@arena/ai";
+import { AgentTelemetry, BudgetManager, type AgentDecision, type ModelConfig, type ResolvedLineup } from "@arena/ai";
 import { startMockOpenRouter, type MockOpenRouter } from "@arena/mock-openrouter";
 import { projectForAgent, projectForSpectator, visibleTo } from "@arena/projector";
 import type { DecisionSummary, EventEnvelope, HandResult, RosterEntry, RunInfo, RunMode, RunPhase, SpectatorView } from "@arena/protocol";
@@ -43,7 +43,8 @@ export interface SessionOptions {
   mode: RunMode;
   hands: number;
   sessionCapUsd: number;
-  registry: ModelRegistry;
+  /** The AI lineup, resolved and frozen when the session is created. */
+  lineup: ResolvedLineup;
   /** Live: the persistent budget ledger. Practice uses an in-memory budget. */
   ledgerPath: string;
   /** Live only. */
@@ -83,6 +84,7 @@ export function rosterEntry(model: ModelConfig, seat: number): RosterEntry {
     family: model.family,
     reasoning,
     pricePerMTok: { input: Math.round(model.pricing.prompt * 1e6 * 1e4) / 1e4, output: Math.round(model.pricing.completion * 1e6 * 1e4) / 1e4 },
+    maxTokens: model.maxTokens,
   };
 }
 
@@ -118,18 +120,19 @@ export class ArenaSession {
     private readonly listener: SessionListener,
     private readonly mock: MockOpenRouter | null,
   ) {
-    this.roster = o.registry.models.map((m, seat) => rosterEntry(m, seat));
+    const lineup = o.lineup;
+    this.roster = lineup.seats.map((m, seat) => rosterEntry(m, seat));
     this.budget =
       o.mode === "live"
-        ? new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: LIMITS.maxPerDecisionUsd, ledgerPath: o.ledgerPath, sessionCapUsd: o.sessionCapUsd })
-        : new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: LIMITS.maxPerDecisionUsd, sessionCapUsd: o.sessionCapUsd });
+        ? new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: lineup.maxPerDecisionUsd, ledgerPath: o.ledgerPath, sessionCapUsd: o.sessionCapUsd })
+        : new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: lineup.maxPerDecisionUsd, sessionCapUsd: o.sessionCapUsd });
     const scheduler = new RealScheduler();
     this.actor = new TableActor(
       {
         ...DEFAULT_TABLE_CONFIG,
         tableId: o.runId,
         name: "Deep Field I",
-        agentTimeoutMs: LIMITS.decisionTimeoutMs,
+        agentTimeoutMs: lineup.decisionTimeoutMs,
         interHandMs: o.interHandMs,
         ...(o.humanActionMs ? { humanActionMs: o.humanActionMs } : {}),
         ...(o.disconnectGraceMs !== undefined ? { disconnectGraceMs: o.disconnectGraceMs } : {}),
@@ -141,7 +144,7 @@ export class ArenaSession {
       mock ? { apiKey: "practice-mock-key", baseUrl: mock.url, appTitle: "AI Poker Arena" } : { apiKey: o.apiKey!, appTitle: "AI Poker Arena" },
       this.info,
     );
-    const agents = buildRoster({ registry: o.registry, client, budget: this.budget, telemetry: this.telemetry, timeoutMs: LIMITS.decisionTimeoutMs, dataCollection: "deny" });
+    const agents = buildRoster({ seats: lineup.seats, client, budget: this.budget, telemetry: this.telemetry, timeoutMs: lineup.decisionTimeoutMs, dataCollection: "deny" });
     const modelAt = (seat: number) => agents.occupants[seat]?.modelId ?? `seat ${seat}`;
 
     this.status = new RunStatusReporter({
@@ -233,6 +236,7 @@ export class ArenaSession {
       sessionCapUsd: this.o.sessionCapUsd,
       startedAt: this.startedAt,
       roster: this.roster,
+      lineup: { hash: this.o.lineup.hash, preset: this.o.lineup.settings.preset, decisionTimeoutMs: this.o.lineup.decisionTimeoutMs, maxPerDecisionUsd: this.o.lineup.maxPerDecisionUsd },
     };
   }
 
