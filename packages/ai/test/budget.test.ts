@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -114,6 +114,38 @@ describe("BudgetManager", () => {
       expect(b.snapshot().spentUsd).toBeCloseTo(0.004, 10);
       expect(() => new BudgetManager({ totalUsd: 10, maxPerDecisionUsd: 0.02, ledgerPath })).toThrow(/created for \$5/);
       expect(JSON.parse(readFileSync(ledgerPath, "utf8"))).not.toHaveProperty("apiKey");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a seeded ledger (deploy/scripts/seed-ledger.sh) counts its historical spending once and keeps its seed marker", () => {
+    const dir = mkdtempSync(join(tmpdir(), "seed-"));
+    const ledgerPath = join(dir, "ledger.json");
+    try {
+      const seeded = {
+        version: 2,
+        totalNano: 5_000_000_000,
+        spentNano: 83_802_666,
+        reportedNano: 48_408_449,
+        unreportedNano: 35_394_217,
+        reservedTotalNano: 619_627_344,
+        overrunNano: 0,
+        requests: 277,
+        refused: 0,
+        updatedAt: "2026-10-17T22:47:26.915Z",
+        seed: { sourceSha256: "e1ad6086", seededAt: "2026-10-18T09:00:00Z", spentNanoAtSeed: 83_802_666, requestsAtSeed: 277 },
+      };
+      writeFileSync(ledgerPath, JSON.stringify(seeded));
+      const a = new BudgetManager({ totalUsd: 5, maxPerDecisionUsd: 0.02, ledgerPath });
+      expect(a.snapshot()).toMatchObject({ spentUsd: 0.083802666, requests: 277 });
+      expect(a.remainingUsd).toBeCloseTo(5 - 0.083802666, 9);
+      const r = a.reserve("m", 0.01);
+      if (r.ok) a.settle(r.reservation, { reportedUsd: 0.001 });
+      const after = JSON.parse(readFileSync(ledgerPath, "utf8"));
+      expect(after.spentNano).toBe(83_802_666 + 1_000_000);
+      expect(after.requests).toBe(278);
+      expect(after.seed).toEqual(seeded.seed); // the marker survives, so a re-seed stays a no-op
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
