@@ -153,7 +153,7 @@ No OpenRouter request was billed: practice uses the mock, live checks were only 
 I can confirm each attempt's outcome from the arena log without seeing the passphrase. The log has lines such as `owner login: wrong passphrase (107.115.29.x, 2/5 in 15 min)`.
 
 ## Production changes these need (none made; each needs your approval)
-1. **New release.** Build and recreate only the poker containers (`ai-poker-arena` project) with release `f…` (this commit). It brings:
+1. **New release.** Build and recreate only the poker containers (`ai-poker-arena` project) from commit `328b815`. It brings:
    - the arena crash fix;
    - sign-in clarity;
    - the Models screen;
