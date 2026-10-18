@@ -1,13 +1,8 @@
 # Deployment Report: poker.usesolvanta.com (Hostinger VPS)
 
-Date: 2026-10-17. Branch `m4/human-play`. **Status: prepared and rehearsed locally; NOT deployed.**
+Date: 2026-10-17 (prepared), **2026-10-18 (deployed)**. Branch `m4/human-play`. **Status: DEPLOYED** at https://poker.usesolvanta.com, owner-only, release `202610180547-f0d0a8f`. Awaiting the owner's iPhone test. See **§11 Production deployment record**.
 
-No production change has been made:
-- nothing installed, written, restarted or reconfigured on the VPS;
-- DNS untouched;
-- no OpenRouter calls.
-
-The server was inspected read-only over the existing authorized SSH entry (`hostinger-vps`). Every production step below waits for your explicit approval.
+The §10 items 1–4 were approved by the owner on 2026-10-18 and executed as described in §11. DNS was created by the owner. No OpenRouter key is deployed and no paid game has run.
 
 ## 1. Server audit (read-only)
 
@@ -190,3 +185,39 @@ Please approve, or adjust, each of these production changes:
 4. Install the weekly certificate renewal cron.
 5. You add the Namecheap A record. I will not touch DNS.
 6. Optional, later: add `OPENROUTER_API_KEY` to the server env file for live games (still behind the confirmation and the caps).
+
+## 11. Production deployment record (2026-10-18)
+
+Approved items 1–4 of §10 were executed. Nothing else on the VPS was changed, restarted or recreated.
+
+| Step | Result |
+|---|---|
+| DNS | `poker` A 2.24.112.246 on both Namecheap nameservers and on 1.1.1.1, 8.8.8.8 and 9.9.9.9; no AAAA; apex still on Vercel |
+| Owner hash | Typed by the owner in a local terminal; only the scrypt hash went to the server (the plaintext was never stored; the local hash file was deleted) |
+| Secrets | `POSTGRES_PASSWORD` and `ARENA_OPERATOR_TOKEN` generated on the server (`openssl rand -hex 32`) in `/opt/ai-poker-arena/shared/.env.production` (root, 600); `OPENROUTER_API_KEY` empty |
+| Stack | `/opt/ai-poker-arena/releases/202610180547-f0d0a8f` (commit `f0d0a8f`, this branch), compose project `ai-poker-arena`; build and start took about 10 minutes; all five services up, four with health checks healthy (backup has none) |
+| Database | Its own `postgres:16.10-alpine`; 3 of 3 migrations applied; lease `poker-prod` epoch 1; first backup written at 05:58 UTC |
+| Internal routing | From the public nginx: `/login` 200, `/` 307 → `/login`, arena internal API 404 through the edge; `8090` listens on 172.16.0.1 only and times out from the internet |
+| Certificate | Let's Encrypt (YE2), CN `poker.usesolvanta.com`, expires 2027-01-16; HTTP-01 through the existing ACME webroot; registered without email (Let's Encrypt no longer sends expiry emails) |
+| nginx | Backups in `/opt/ai-poker-arena/nginx-backup-20261018T064218Z/` (template and rendered config). The live config equalled the template rendering; the block was appended to **both** (no separate conf.d file), so a restart or recreate of that container renders the same config. `nginx -t` passed; `nginx -s reload` (graceful). Container not restarted |
+| Renewal | `/etc/cron.d/poker-cert-renew`: Mondays 04:17 UTC, `issue-cert.sh renew` (renews within 30 days of expiry, then a graceful reload); `--dry-run` succeeded; log `/opt/ai-poker-arena/cert-renew.log` |
+| Public checks | HTTP → HTTPS 301; HSTS, `X-Frame-Options: DENY`, nosniff and `no-referrer` present; `/` 307 → `/login`; wrong passphrase 401; guest sign-up 403 (owner-only); history and control 401, ws-ticket 401, quote 403 without a session; anonymous WSS opened, **0 messages, closed 4401 after 5.4 s**; foreign-origin WebSocket 403 |
+| Existing services | hermes, bcl (caddy, n8n, app, postgres) and telefonai (factory, nginx) still show their original uptime (23 h), so none was restarted; hermes restart count 0; no nginx errors after the reload; telefonai HTTPS 200; host load about 0.1, 6 GiB RAM available |
+
+Not verified by me: a successful owner sign-in and play, since only the owner knows the passphrase. That is the iPhone test.
+
+Notes:
+- **SSH rate limit:** ufw's `LIMIT` on port 22 refused SSH twice when connections came in quick succession. It cleared after about a minute each time, and services were unaffected. Later work used one multiplexed connection. Use `ControlMaster` or a single session for scripted work.
+- **Owner login test:** one wrong-passphrase test was made from the operator's Mac (counts toward that address's 5-per-15-minutes lockout).
+
+### Rollback (production)
+
+1. **Take the site offline at the proxy only:**
+   - `B=/opt/ai-poker-arena/nginx-backup-20261018T064218Z`
+   - `cat $B/default.conf.template > /opt/telefonai-demo-factory-staging/nginx/default.conf.template` (`cat >` keeps the inode of the bind mount).
+   - `docker cp $B/default.conf.rendered telefonai-demo-factory-staging-nginx-1:/etc/nginx/conf.d/default.conf`
+   - `docker exec telefonai-demo-factory-staging-nginx-1 nginx -t && docker exec telefonai-demo-factory-staging-nginx-1 nginx -s reload`
+2. **Stop the app (keeps data):** `cd /opt/ai-poker-arena/current && docker compose -p ai-poker-arena -f deploy/compose.yaml --env-file deploy/.env.production down`. Add `-v` to also delete data, after taking a backup.
+3. **Previous release:** `/opt/ai-poker-arena/bin/rollback.sh`. There is only one release so far.
+4. **Renewal:** `rm /etc/cron.d/poker-cert-renew`. To delete the certificate, run `docker run --rm -v /opt/telefonai-demo-factory-staging/letsencrypt:/etc/letsencrypt certbot/certbot:v4.2.0 delete --cert-name poker.usesolvanta.com`.
+5. **DNS:** delete the `poker` A record in Namecheap (owner).
