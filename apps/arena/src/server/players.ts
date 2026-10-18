@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
 import { and, eq, gt, isNull } from "drizzle-orm";
 import { schema, type ArenaDb } from "@arena/db";
 
@@ -37,16 +37,66 @@ export function validDisplayName(name: unknown): string | null {
 const hash = (token: string) => createHash("sha256").update(token).digest("hex");
 
 interface Store {
-  create(userId: string, displayName: string, sessionId: string, tokenHash: string, expiresAt: Date): Promise<void>;
+  create(userId: string, displayName: string, sessionId: string, tokenHash: string, expiresAt: Date, kind?: "guest" | "operator"): Promise<void>;
   find(tokenHash: string): Promise<PlayerIdentity | null>;
   revoke(tokenHash: string): Promise<string | null>;
 }
 
+/* ── Owner access (deployment): one passphrase, scrypt-hashed, brute-force limited ── */
+
+export const OWNER_SESSION_TTL_MS = 30 * 24 * 60 * 60_000;
+const OWNER_USER_ID = "owner";
+
+/**
+ * `scrypt:N:r:p:salt:hash` (base64url). Generate with `pnpm owner:hash`.
+ * Colons, not dollar signs: env files (Docker Compose) would interpolate `$`.
+ */
+export function hashPassphrase(passphrase: string, salt = randomBytes(16)): string {
+  const N = 1 << 15;
+  const r = 8;
+  const p = 1;
+  const key = scryptSync(passphrase.normalize("NFKC"), salt, 32, { N, r, p, maxmem: 64 * 1024 * 1024 });
+  return `scrypt:${N}:${r}:${p}:${salt.toString("base64url")}:${key.toString("base64url")}`;
+}
+
+export function verifyPassphrase(passphrase: string, stored: string): boolean {
+  const parts = stored.split(":");
+  if (parts.length !== 6 || parts[0] !== "scrypt") return false;
+  const [, n, r, p, salt, hash] = parts;
+  const expected = Buffer.from(hash!, "base64url");
+  const key = scryptSync(passphrase.normalize("NFKC"), Buffer.from(salt!, "base64url"), expected.length, {
+    N: Number(n),
+    r: Number(r),
+    p: Number(p),
+    maxmem: 64 * 1024 * 1024,
+  });
+  return key.length === expected.length && timingSafeEqual(key, expected);
+}
+
+/** Failed-login limits: per client (5 per 15 min) and overall (20 per hour). */
+class LoginLimiter {
+  private readonly perClient = new Map<string, number[]>();
+  private global: number[] = [];
+  blocked(client: string, now = Date.now()): boolean {
+    const mine = (this.perClient.get(client) ?? []).filter((t) => now - t < 15 * 60_000);
+    this.perClient.set(client, mine);
+    this.global = this.global.filter((t) => now - t < 60 * 60_000);
+    return mine.length >= 5 || this.global.length >= 20;
+  }
+  fail(client: string, now = Date.now()): void {
+    this.perClient.set(client, [...(this.perClient.get(client) ?? []), now]);
+    this.global.push(now);
+  }
+  succeed(client: string): void {
+    this.perClient.delete(client);
+  }
+}
+
 class DbStore implements Store {
   constructor(private readonly db: ArenaDb) {}
-  async create(userId: string, displayName: string, sessionId: string, tokenHash: string, expiresAt: Date): Promise<void> {
+  async create(userId: string, displayName: string, sessionId: string, tokenHash: string, expiresAt: Date, kind: "guest" | "operator" = "guest"): Promise<void> {
     await this.db.transaction(async (tx) => {
-      await tx.insert(schema.users).values({ id: userId, kind: "guest", displayName });
+      await tx.insert(schema.users).values({ id: userId, kind, displayName }).onConflictDoUpdate({ target: schema.users.id, set: { displayName } });
       await tx.insert(schema.playerSessions).values({ id: sessionId, userId, tokenHash, expiresAt });
     });
   }
@@ -90,6 +140,7 @@ class MemoryStore implements Store {
 
 export class PlayerAuth {
   private readonly store: Store;
+  private readonly limiter = new LoginLimiter();
   private readonly tickets = new Map<string, { identity: PlayerIdentity; expiresAt: number }>();
 
   constructor(db: ArenaDb | undefined, private readonly sessionTtlMs = SESSION_TTL_MS) {
@@ -101,6 +152,23 @@ export class PlayerAuth {
     const token = randomBytes(32).toString("base64url");
     const identity: PlayerIdentity = { sessionId: randomUUID(), userId: `guest-${randomUUID()}`, displayName, expiresAt: Date.now() + this.sessionTtlMs };
     await this.store.create(identity.userId, displayName, identity.sessionId, hash(token), new Date(identity.expiresAt));
+    return { token, identity };
+  }
+
+  /**
+   * Owner sign-in (owner access mode). Returns null on a wrong passphrase or
+   * when the client (or the server overall) is locked out after failures.
+   */
+  async ownerLogin(passphrase: unknown, client: string, ownerHash: string, ownerName: string): Promise<{ token: string; identity: PlayerIdentity } | "locked" | null> {
+    if (this.limiter.blocked(client)) return "locked";
+    if (typeof passphrase !== "string" || passphrase.length < 1 || passphrase.length > 512 || !verifyPassphrase(passphrase, ownerHash)) {
+      this.limiter.fail(client);
+      return null;
+    }
+    this.limiter.succeed(client);
+    const token = randomBytes(32).toString("base64url");
+    const identity: PlayerIdentity = { sessionId: randomUUID(), userId: OWNER_USER_ID, displayName: ownerName, expiresAt: Date.now() + OWNER_SESSION_TTL_MS };
+    await this.store.create(identity.userId, ownerName, identity.sessionId, hash(token), new Date(identity.expiresAt), "operator");
     return { token, identity };
   }
 

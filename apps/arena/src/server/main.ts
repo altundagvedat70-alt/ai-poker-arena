@@ -58,6 +58,18 @@ const server = new ArenaServer({
   operatorToken: process.env.ARENA_OPERATOR_TOKEN || undefined,
   allowedOrigins: origins,
   ...(lease && db ? { db: db.db, recovery, lease } : {}),
+  // Deployment: ARENA_ACCESS_MODE=owner with ARENA_OWNER_PASSPHRASE_HASH (pnpm owner:hash).
+  access:
+    process.env.ARENA_ACCESS_MODE === "owner"
+      ? (() => {
+          const hash = process.env.ARENA_OWNER_PASSPHRASE_HASH;
+          if (!hash?.startsWith("scrypt:")) {
+            console.error("ARENA_ACCESS_MODE=owner needs ARENA_OWNER_PASSPHRASE_HASH (pnpm owner:hash); refusing to start open.");
+            process.exit(1);
+          }
+          return { mode: "owner" as const, ownerPassphraseHash: hash, ownerName: process.env.ARENA_OWNER_NAME ?? "Owner" };
+        })()
+      : { mode: "open" as const },
   humans: {
     maxHumans: 1,
     actionMs: Number(process.env.ARENA_HUMAN_ACTION_MS ?? 20_000),
@@ -70,7 +82,9 @@ const server = new ArenaServer({
     practiceLatencyMs: Number(process.env.ARENA_PRACTICE_LATENCY_MS ?? 350),
   },
 });
-const { port: bound } = await server.listen(port, "127.0.0.1");
+// Loopback by default; containers set ARENA_HOST=0.0.0.0 (the port is never published, only the edge reaches it).
+const host = process.env.ARENA_HOST ?? "127.0.0.1";
+const { port: bound } = await server.listen(port, host);
 
 // Ownership: run games only while holding the table's lease. On every acquisition,
 // recover this key's interrupted hands (never another server's).
@@ -96,7 +110,7 @@ if (lease && db) {
   if (!owned.isOwner) console.log(`ownership: standby for ${TABLE_KEY} (another server owns it)`);
 }
 console.log(
-  `arena server on http://127.0.0.1:${bound} (spectator socket /live); operator routes ${process.env.ARENA_OPERATOR_TOKEN ? "enabled" : "DISABLED (no ARENA_OPERATOR_TOKEN)"}; live runs ${process.env.ARENA_DISABLE_LIVE === "1" ? "DISABLED" : "need operator confirmation"}; no run started`,
+  `arena server on http://${host}:${bound} (spectator socket /live); operator routes ${process.env.ARENA_OPERATOR_TOKEN ? "enabled" : "DISABLED (no ARENA_OPERATOR_TOKEN)"}; live runs ${process.env.ARENA_DISABLE_LIVE === "1" ? "DISABLED" : "need operator confirmation"}; access ${process.env.ARENA_ACCESS_MODE === "owner" ? "OWNER-ONLY" : "open (development)"}; no run started`,
 );
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {

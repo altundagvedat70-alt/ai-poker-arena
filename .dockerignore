@@ -1,0 +1,14 @@
+**/node_modules
+**/.next
+.git
+.env
+.env.*
+!.env.example
+.arena
+.claude
+test-results
+playwright-report
+docs/screenshots
+tools/oracle-pokerkit/.venv
+**/*.log
+deploy/.env.production

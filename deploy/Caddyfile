@@ -1,0 +1,30 @@
+# Internal edge for the poker stack (plain HTTP inside the host; TLS terminates at the public proxy).
+# Routes the WebSocket to the arena and everything else to the web app. The arena's HTTP API
+# (operator, internal identity routes, history) is never routed: only /live reaches the arena.
+{
+	admin off
+	auto_https off
+	servers {
+		# The public proxy runs on this host: keep its X-Forwarded-* (client IP and https).
+		trusted_proxies static private_ranges
+	}
+}
+
+:80 {
+	encode zstd gzip
+	header {
+		-Server
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		X-Frame-Options DENY
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+	}
+	handle /live {
+		reverse_proxy arena:4100 {
+			stream_timeout 24h
+		}
+	}
+	handle {
+		reverse_proxy web:3000
+	}
+}

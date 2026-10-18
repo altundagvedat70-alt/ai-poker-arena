@@ -31,7 +31,7 @@ async function control(path: string, init?: RequestInit): Promise<{ ok: boolean;
   return { ok: res.ok, body };
 }
 
-export function Arena({ wsUrl }: { wsUrl: string }) {
+export function Arena({ wsUrl, accessMode = "open" }: { wsUrl: string; accessMode?: "open" | "owner" }) {
   const [state, dispatch] = useReducer(reduce, initialState);
   const [displayed, setDisplayed] = useState<SpectatorView | null>(null);
   const [playing, setPlaying] = useState<Playing | null>(null);
@@ -44,7 +44,8 @@ export function Arena({ wsUrl }: { wsUrl: string }) {
   const socketRef = useRef<ArenaSocket | null>(null);
   // Human player (M4): identity, private seat state, and pending commands.
   const [auth, setAuth] = useState<{ signedIn: boolean; displayName?: string } | null>(null);
-  const authRef = useRef(false);
+  // Owner mode: the page only renders for a signed-in owner, so every connection authenticates.
+  const authRef = useRef(accessMode === "owner");
   const [you, setYou] = useState<You | null>(null);
   const [signInOpen, setSignInOpen] = useState(false);
   const [seatOpen, setSeatOpen] = useState(false);
@@ -172,11 +173,15 @@ export function Arena({ wsUrl }: { wsUrl: string }) {
   const send = useCallback((command: Parameters<ArenaSocket["send"]>[0]) => socketRef.current?.send(command) ?? false, []);
   const signOut = useCallback(async () => {
     await playerApi.signOut();
+    if (accessMode === "owner") {
+      window.location.replace("/login");
+      return;
+    }
     authRef.current = false;
     setAuth({ signedIn: false });
     setYou(null);
     socketRef.current?.reconnect();
-  }, []);
+  }, [accessMode]);
 
   const run = state.run;
   const roster = run?.roster ?? [];

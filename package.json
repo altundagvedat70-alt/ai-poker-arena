@@ -14,7 +14,9 @@
     "arena:server": "tsx apps/arena/src/server/main.ts",
     "arena:dev": "tsx scripts/dev.ts",
     "typecheck:web": "pnpm --filter @arena/web typecheck",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "owner:hash": "tsx apps/arena/src/cli/owner-hash.ts",
+    "test:deploy": "playwright test -c playwright.deploy.config.ts"
   },
   "engines": {
     "node": ">=22"

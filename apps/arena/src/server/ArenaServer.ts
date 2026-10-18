@@ -63,6 +63,11 @@ export interface ArenaServerOptions {
   lease?: TableLease;
   /** Human seats (M4). */
   humans?: { maxHumans: number; actionMs: number; disconnectGraceMs: number; sessionTtlMs?: number };
+  /**
+   * "open" (local development): anyone may watch; guests may sign in.
+   * "owner" (deployment): one owner passphrase; even watching needs the owner's session.
+   */
+  access?: { mode: "open" } | { mode: "owner"; ownerPassphraseHash: string; ownerName: string };
 }
 
 const MAX_HUMANS = 1;
@@ -152,11 +157,21 @@ export class ArenaServer {
     const alive = ws as WebSocket & { isAlive?: boolean };
     alive.isAlive = true;
     ws.on("pong", () => (alive.isAlive = true));
-    this.hub.attach(ws);
+    // Owner access: nothing (not even the public table) until the connection authenticates.
+    const gated = this.o.access?.mode === "owner";
+    let attached = false;
+    let pendingResume: { epoch: string | null; lastSeq: number | null } | null = null;
+    const attach = () => {
+      if (attached) return;
+      attached = true;
+      this.hub.attach(ws);
+    };
+    if (!gated) attach();
+    const authDeadline = gated ? setTimeout(() => !attached && ws.close(4401, "authentication required"), 5_000) : null;
     // A client that says nothing still gets the current state.
     let greeted = false;
     const fallback = setTimeout(() => {
-      if (!greeted && ws.readyState === ws.OPEN) this.hub.sendSnapshot(ws);
+      if (attached && !greeted && ws.readyState === ws.OPEN) this.hub.sendSnapshot(ws);
       greeted = true;
     }, 1_500);
     // Token bucket: bursts up to RATE_BURST, refilled at CLIENT_MSGS_PER_SECOND. Excess messages
@@ -190,6 +205,10 @@ export class ArenaServer {
       }
       const msg = parsed.data;
       if (msg.type === "resume") {
+        if (!attached) {
+          pendingResume = { epoch: msg.epoch, lastSeq: msg.lastSeq };
+          return;
+        }
         greeted = true;
         clearTimeout(fallback);
         this.hub.resume(ws, msg.epoch, msg.lastSeq);
@@ -203,15 +222,25 @@ export class ArenaServer {
           return;
         }
         this.playerSockets.set(ws, identity);
+        if (authDeadline) clearTimeout(authDeadline);
+        attach();
         this.session?.actor.setConnected(identity.userId, true);
         this.direct(ws, { type: "command_result", command: "auth", ok: true, error: null, actionId: null });
+        if (pendingResume) {
+          greeted = true;
+          clearTimeout(fallback);
+          this.hub.resume(ws, pendingResume.epoch, pendingResume.lastSeq);
+          pendingResume = null;
+        }
         this.pushYou(identity.userId);
         return;
       }
+      if (!attached) return; // gated: nothing else before authentication
       this.playerCommand(ws, msg);
     });
     const gone = () => {
       clearTimeout(fallback);
+      if (authDeadline) clearTimeout(authDeadline);
       this.hub.detach(ws);
       const identity = this.playerSockets.get(ws);
       if (!identity) return;
@@ -396,7 +425,17 @@ export class ArenaServer {
     if (req.method === "POST" && path.startsWith("/api/internal/")) {
       const body = (await readJson(req)) as { displayName?: unknown; token?: unknown } | null;
       switch (path) {
+        case "/api/internal/owner-login": {
+          const access = this.o.access;
+          if (access?.mode !== "owner") return this.json(res, 404, { error: "owner access is not enabled" });
+          const client = typeof (body as { client?: unknown } | null)?.client === "string" ? String((body as { client: string }).client).slice(0, 64) : "unknown";
+          const r = await this.players.ownerLogin((body as { passphrase?: unknown } | null)?.passphrase, client, access.ownerPassphraseHash, access.ownerName);
+          if (r === "locked") return this.json(res, 429, { error: "too many attempts; try again later" });
+          if (!r) return this.json(res, 401, { error: "wrong passphrase" });
+          return this.json(res, 200, { token: r.token, displayName: r.identity.displayName, expiresAt: r.identity.expiresAt });
+        }
         case "/api/internal/players": {
+          if (this.o.access?.mode === "owner") return this.json(res, 403, { error: "guest sign-in is disabled: this arena is owner-only" });
           const name = validDisplayName(body?.displayName);
           if (!name) return this.json(res, 400, { error: "display name: 2 to 24 letters, digits, spaces, . _ ' -" });
           const { token, identity } = await this.players.createGuest(name);

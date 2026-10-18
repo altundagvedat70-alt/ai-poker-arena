@@ -1707,6 +1707,57 @@ input {
   font-size: 15px;
 }
 
+.login {
+  display: grid;
+  place-items: center;
+  min-height: 100dvh;
+  padding: 16px;
+}
+.login__card {
+  display: grid;
+  gap: 14px;
+  width: min(380px, 100%);
+  padding: 28px 24px;
+  border-radius: 18px;
+  border: 1px solid var(--graphite-3);
+  background: rgba(14, 16, 19, 0.92);
+  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.6);
+}
+.login__sub {
+  margin: 0;
+  color: var(--ash);
+  font-size: 13px;
+}
+.login__submit {
+  height: 44px;
+}
+.login .field input {
+  height: 44px;
+  font-size: 16px; /* 16px: iOS Safari does not zoom the page on focus */
+}
+
+.mobile-only {
+  display: none;
+}
+@media (max-width: 767px) {
+  .mobile-only {
+    display: revert;
+  }
+  /* Room to scroll your own seat above the pinned action bar. */
+  .arena:has(.action-bar) .main {
+    padding-bottom: 96px;
+  }
+}
+
+.btn--toggle-on {
+  border-color: var(--phosphor);
+  color: var(--phosphor);
+}
+.seat__toact,
+.seat__you {
+  white-space: nowrap;
+}
+
 /* Reduced motion: the OS setting or the in-page toggle. */
 html[data-motion="reduced"] *,
 html[data-motion="reduced"] *::before,
@@ -1914,7 +1965,34 @@ html[data-motion="reduced"] *::after {
   }
   .action-bar__buttons {
     display: grid;
+    grid-template-columns: repeat(3, 1fr);
+  }
+  .action-bar__buttons .btn {
+    height: 44px; /* touch target */
+  }
+  .action-bar__sizing {
+    display: none;
+  }
+  .action-bar__sizing--open {
+    display: flex;
+  }
+  .action-bar__sheet-actions {
+    display: grid;
     grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    width: 100%;
+  }
+  .action-bar__sheet-actions .btn {
+    height: 44px;
+  }
+  .desk-only {
+    display: none !important;
+  }
+  .action-bar {
+    align-items: center;
+  }
+  .action-bar__sizing input[type="number"] {
+    font-size: 16px; /* no zoom on focus in iOS Safari */
   }
   .action-bar__buttons .btn {
     min-width: 0;

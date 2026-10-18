@@ -34,3 +34,7 @@ playwright-report/
 
 # Local editor/agent settings
 .claude/
+
+# Deployment: the real env file and local backups stay out of git
+!deploy/.env.production.example
+deploy/backups/

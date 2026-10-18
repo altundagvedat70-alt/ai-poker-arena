@@ -70,7 +70,26 @@ export function sessionToken(request: Request): string | null {
 }
 
 export function sessionCookie(request: Request, token: string | null, maxAgeSeconds: number): string {
-  const secure = new URL(request.url).protocol === "https:" || request.headers.get("x-forwarded-proto") === "https";
+  const secure = process.env.ARENA_COOKIE_SECURE === "1" || new URL(request.url).protocol === "https:" || request.headers.get("x-forwarded-proto") === "https";
   const value = token ? encodeURIComponent(token) : "";
   return `${SESSION_COOKIE}=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${token ? maxAgeSeconds : 0}${secure ? "; Secure" : ""}`;
+}
+
+/** "owner" in deployment: every page and route needs the owner's session. */
+export function accessMode(): "owner" | "open" {
+  return process.env.ARENA_ACCESS_MODE === "owner" ? "owner" : "open";
+}
+
+/** In owner mode: refuse unless the request carries a valid owner session (checked with the arena). */
+export async function requireOwner(request: Request): Promise<Response | null> {
+  if (accessMode() !== "owner") return null;
+  const token = sessionToken(request);
+  if (!token) return Response.json({ error: "sign in required" }, { status: 401 });
+  const r = await internal("me", { token });
+  return r.status === 200 ? null : Response.json({ error: "sign in required" }, { status: 401 });
+}
+
+/** The client address as seen by the reverse proxy (for login rate limiting only). */
+export function clientAddress(request: Request): string {
+  return (request.headers.get("x-real-ip") ?? request.headers.get("x-forwarded-for")?.split(",")[0] ?? "unknown").trim().slice(0, 64);
 }

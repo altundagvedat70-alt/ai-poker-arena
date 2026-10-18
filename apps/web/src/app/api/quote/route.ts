@@ -1,7 +1,7 @@
-import { forward, rejectCrossSite } from "@/lib/operator";
+import { forward, rejectCrossSite, requireOwner } from "@/lib/operator";
 
 export async function GET(request: Request): Promise<Response> {
-  const denied = rejectCrossSite(request);
+  const denied = rejectCrossSite(request) ?? (await requireOwner(request));
   if (denied) return denied;
   const url = new URL(request.url);
   const hands = Number(url.searchParams.get("hands"));

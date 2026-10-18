@@ -1,0 +1,124 @@
+# AI Poker Arena production stack. Project name: ai-poker-arena.
+#   docker compose -p ai-poker-arena -f deploy/compose.yaml --env-file deploy/.env.production up -d --build
+# Isolated from every other stack on the host: own networks, own database, own volumes.
+# The only published port is the internal edge, bound to EDGE_BIND (a host-only address).
+name: ai-poker-arena
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "10m", max-file: "3" }
+
+services:
+  postgres:
+    image: postgres:16.10-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: arena
+      POSTGRES_USER: arena
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [internal]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U arena -d arena"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 768M }
+    logging: *logging
+
+  arena:
+    build: { context: .., dockerfile: deploy/Dockerfile, target: arena }
+    image: ai-poker-arena/arena:${RELEASE:-current}
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      ARENA_PORT: "4100"
+      ARENA_HOST: 0.0.0.0 # inside the internal network only; never published
+      DATABASE_URL: postgres://arena:${POSTGRES_PASSWORD}@postgres:5432/arena
+      ARENA_OPERATOR_TOKEN: ${ARENA_OPERATOR_TOKEN:?set ARENA_OPERATOR_TOKEN}
+      ARENA_WEB_ORIGINS: ${PUBLIC_ORIGIN:?set PUBLIC_ORIGIN}
+      ARENA_TABLE_KEY: ${ARENA_TABLE_KEY:-poker-prod}
+      ARENA_ACCESS_MODE: owner
+      ARENA_OWNER_PASSPHRASE_HASH: ${ARENA_OWNER_PASSPHRASE_HASH:?set ARENA_OWNER_PASSPHRASE_HASH}
+      ARENA_OWNER_NAME: ${ARENA_OWNER_NAME:-Owner}
+      # Optional. Without a key, live (paid) runs are impossible; practice always works.
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      ARENA_DISABLE_LIVE: ${ARENA_DISABLE_LIVE:-0}
+    volumes:
+      - arena_state:/app/.arena # budget ledger (spending across restarts) and run status files
+    networks: [internal, egress]
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 1G }
+    logging: *logging
+
+  web:
+    build: { context: .., dockerfile: deploy/Dockerfile, target: web }
+    image: ai-poker-arena/web:${RELEASE:-current}
+    restart: unless-stopped
+    depends_on:
+      arena: { condition: service_healthy }
+    environment:
+      # Allow-listed: no OpenRouter key, no database settings.
+      ARENA_HTTP_URL: http://arena:4100
+      ARENA_PUBLIC_WS_URL: ${PUBLIC_WS_URL:?set PUBLIC_WS_URL}
+      ARENA_OPERATOR_TOKEN: ${ARENA_OPERATOR_TOKEN}
+      ARENA_ACCESS_MODE: owner
+      ARENA_COOKIE_SECURE: ${ARENA_COOKIE_SECURE:-1}
+    networks: [internal]
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 768M }
+    logging: *logging
+
+  edge:
+    image: caddy:2.10.2-alpine
+    restart: unless-stopped
+    depends_on:
+      web: { condition: service_healthy }
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    ports:
+      - "${EDGE_BIND:-127.0.0.1:8090}:80"
+    networks: [internal, edge]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/login"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 128M }
+    logging: *logging
+
+  backup:
+    image: postgres:16.10-alpine
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+    volumes:
+      - ./backup.sh:/backup.sh:ro
+      - ${BACKUP_DIR:-./backups}:/backups
+    entrypoint: ["/bin/sh", "/backup.sh"]
+    networks: [internal]
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256M }
+    logging: *logging
+
+networks:
+  internal:
+    internal: true # no route out: database, web app and backups cannot reach the internet
+  egress: {} # the arena's route to OpenRouter
+  edge: {} # the published edge port
+
+volumes:
+  pgdata:
+  arena_state:

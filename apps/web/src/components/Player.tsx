@@ -240,6 +240,8 @@ export function ActionBar({ you, send, pending, onSent }: { you: You; send: Send
   const kind: "raise" | "bet" = legal.raise ? "raise" : "bet";
   const pot = view.pots.reduce((a, p) => a + p.amount, 0) + view.seats.reduce((a, s) => a + s.streetBet, 0);
   const [amount, setAmount] = useState<number>(range?.min ?? 0);
+  // Phones: the sizing controls open as a sheet only when wanted, so the bar never hides your seat.
+  const [sizing, setSizing] = useState(false);
   useEffect(() => setAmount(range?.min ?? 0), [turn.turnId, range?.min]);
 
   // Sizes are street totals ("raise to"), clamped to the legal range.
@@ -295,18 +297,23 @@ export function ActionBar({ you, send, pending, onSent }: { you: You; send: Send
             </button>
           )}
           {range && (
-            <button className="btn btn--primary" onClick={doBet} disabled={pending} data-testid="act-bet">
+            <button className="btn btn--primary desk-only" onClick={doBet} disabled={pending} data-testid="act-bet">
               {amount >= range.max ? `All-in ${chips(range.max)}` : `${kind === "raise" ? "Raise to" : "Bet"} ${chips(clamp(amount))}`}
             </button>
           )}
           {range && amount < range.max && (
-            <button className="btn btn--allin" onClick={doAllIn} disabled={pending} data-testid="act-allin">
+            <button className="btn btn--allin desk-only" onClick={doAllIn} disabled={pending} data-testid="act-allin">
               All-in {chips(range.max)}
+            </button>
+          )}
+          {range && (
+            <button className={`btn mobile-only${sizing ? " btn--toggle-on" : ""}`} onClick={() => setSizing((v) => !v)} aria-expanded={sizing} disabled={pending} data-testid="act-size">
+              {kind === "raise" ? "Raise" : "Bet"} {sizing ? "▴" : "▾"}
             </button>
           )}
         </div>
         {range && (
-          <div className="action-bar__sizing">
+          <div className={`action-bar__sizing${sizing ? " action-bar__sizing--open" : ""}`}>
             <input
               type="range"
               min={range.min}
@@ -338,6 +345,16 @@ export function ActionBar({ you, send, pending, onSent }: { you: You; send: Send
             ))}
             <span className="action-bar__hint num">
               min {chips(range.min)} · max {chips(range.max)}
+            </span>
+            <span className="action-bar__sheet-actions mobile-only">
+              <button className="btn btn--primary" onClick={doBet} disabled={pending} data-testid="act-bet-mobile">
+                {amount >= range.max ? `All-in ${chips(range.max)}` : `${kind === "raise" ? "Raise to" : "Bet"} ${chips(clamp(amount))}`}
+              </button>
+              {amount < range.max && (
+                <button className="btn btn--allin" onClick={doAllIn} disabled={pending}>
+                  All-in {chips(range.max)}
+                </button>
+              )}
             </span>
           </div>
         )}
