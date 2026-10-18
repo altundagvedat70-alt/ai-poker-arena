@@ -17,7 +17,7 @@ DIR=${SECRETS_DIR:-/opt/ai-poker-arena/shared/secrets}
 FILE=$DIR/openrouter_api_key
 APP_UID=1000
 
-install -d -m 0500 -o "$APP_UID" -g "$APP_UID" "$DIR"
+mkdir -p "$DIR" && chown "$APP_UID:$APP_UID" "$DIR" && chmod 0500 "$DIR"
 
 if [ "${1:-}" = "--remove" ]; then
   rm -f "$FILE"
