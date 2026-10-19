@@ -178,7 +178,7 @@
         "completion": 1e-05,
         "request": 0.0
       },
-      "maxTokens": 2048,
+      "maxTokens": 1024,
       "reasoning": {
         "supported": true,
         "effort": "low",
@@ -212,7 +212,7 @@
           }
         ]
       },
-      "maxTokens": 2048,
+      "maxTokens": 1024,
       "reasoning": {
         "supported": true,
         "effort": "low",
@@ -247,7 +247,7 @@
           }
         ]
       },
-      "maxTokens": 2048,
+      "maxTokens": 1024,
       "reasoning": {
         "supported": true,
         "effort": "low",
@@ -275,7 +275,7 @@
         "request": 0.0,
         "internalReasoning": 1e-05
       },
-      "maxTokens": 2048,
+      "maxTokens": 1024,
       "reasoning": {
         "supported": true,
         "effort": "low",
@@ -300,7 +300,7 @@
         "completion": 2e-05,
         "request": 0.0
       },
-      "maxTokens": 2048,
+      "maxTokens": 1024,
       "reasoning": {
         "supported": true,
         "effort": "low",
@@ -327,7 +327,7 @@
         "completion": 5e-05,
         "request": 0.0
       },
-      "maxTokens": 2048,
+      "maxTokens": 1024,
       "reasoning": {
         "supported": true,
         "effort": "low",
@@ -361,7 +361,7 @@
           }
         ]
       },
-      "maxTokens": 2048,
+      "maxTokens": 1024,
       "reasoning": {
         "supported": true,
         "effort": "low",

@@ -106,7 +106,7 @@ Added from `GET https://openrouter.ai/api/v1/models` and per-model `/endpoints` 
 | Frontier | Claude Fable 5.1 | `anthropic/claude-fable-5.1` | $10 / $50 | mandatory; low…max; default high |
 | Frontier | GPT-6 Astra | `openai/gpt-6-astra` | $10 / $50 (above 272k-token prompts: $20 / $75) | mandatory; low…max; default medium |
 
-New models default to **effort low** and **2048 max output tokens**. Reasoning tokens count toward that budget. The owner can choose:
+New models default to **effort low** and **1024 max output tokens** (lowered from 2048 on 2026-10-18: live answers used 50–81 output tokens, and a 2048-token worst case made each Fable or Astra request reserve about $0.11, ending small-cap games in the first hand). Reasoning tokens count toward that budget. The owner can choose:
 - any effort the catalog lists for the model (`none` only where reasoning is optional);
 - max output tokens from 256 to 4096 (1024 for Llama 4 Maverick).
 

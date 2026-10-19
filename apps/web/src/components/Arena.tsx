@@ -457,7 +457,8 @@ function StartDialog({ onClose, onStarted, onChangeModels }: { onClose: () => vo
   }, [liveHands, maxUsd, mode]);
 
   const quoteValid = quote !== null && quote.hands === liveHands && quote.maxUsd === maxUsd && quote.expiresAt > Date.now();
-  const canStartLive = quoteValid && quote!.keyConfigured && quote!.liveReady !== false && typed === LIVE_CONFIRMATION_PHRASE && !busy;
+  const capTooLow = quoteValid && quote!.capGuide !== undefined && maxUsd < quote!.capGuide.minimumUsd;
+  const canStartLive = quoteValid && quote!.keyConfigured && quote!.liveReady !== false && !capTooLow && typed === LIVE_CONFIRMATION_PHRASE && !busy;
 
   const getQuote = async () => {
     setError(null);
@@ -583,6 +584,18 @@ function StartDialog({ onClose, onStarted, onChangeModels }: { onClose: () => vo
                 <p className="quote__notice">
                   {quote.notice} Per-decision cap: ${quote.estimate.perDecisionCapUsd}.
                 </p>
+                {quote.capGuide && (
+                  <div className={capTooLow ? "quote__warn" : "quote__notice"} data-testid="cap-guide">
+                    {capTooLow
+                      ? `A $${maxUsd} cap would end this game during the first hand. Each request first reserves its worst case (up to ${usd(quote.capGuide.largestRequestUsd)} for ${quote.capGuide.largestRequestModel}). Minimum $${quote.capGuide.minimumUsd}; suggested $${quote.capGuide.suggestedUsd} for ${liveHands} hands.`
+                      : `Suggested cap for ${liveHands} hands: $${quote.capGuide.suggestedUsd} (minimum $${quote.capGuide.minimumUsd}). Unused budget is not spent.`}
+                    {maxUsd !== quote.capGuide.suggestedUsd && (
+                      <button type="button" className="btn btn--ghost btn--small" onClick={() => setMaxUsd(quote.capGuide!.suggestedUsd)} data-testid="use-suggested-cap">
+                        Use ${quote.capGuide.suggestedUsd}
+                      </button>
+                    )}
+                  </div>
+                )}
                 {quote.liveReady === false && (
                   <p className="quote__warn" data-testid="quote-not-ready">
                     This lineup cannot be played live: {(quote.issues ?? []).join(" ")}

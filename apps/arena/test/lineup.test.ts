@@ -3,7 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import WebSocket from "ws";
-import { AgentTelemetry, BudgetManager, ModelRegistry, OpenRouterClient, lineupFromPreset, type CatalogEntry } from "@arena/ai";
+import { AgentTelemetry, BudgetManager, ModelRegistry, OpenRouterClient, lineupFromPreset, resolveLineup, type CatalogEntry } from "@arena/ai";
+import { capGuidance } from "../src/server/ArenaServer";
+import { estimatePromptSize, estimates } from "../src/runs/shared";
 import { buildRoster } from "../src/agents/roster";
 import { createTestDatabase, testDatabaseAvailable } from "@arena/db/testing";
 import { ModelsStateSchema, ServerMessageSchema, type ModelsState, type Quote, type ServerMessage } from "@arena/protocol";
@@ -161,7 +163,7 @@ describe("AI lineup: runs", () => {
     const session = a.server.currentSession!;
     const run = session.runInfo;
     expect(run.roster.map((r) => r.modelId)).toEqual(settings.seats.map((s) => s.modelId));
-    expect(run.roster[1]).toMatchObject({ label: "Claude Fable 5.1", reasoning: "effort low", maxTokens: 2048 });
+    expect(run.roster[1]).toMatchObject({ label: "Claude Fable 5.1", reasoning: "effort low", maxTokens: 1024 });
     expect(run.lineup).toMatchObject({ preset: null, decisionTimeoutMs: 60_000, maxPerDecisionUsd: 0.15 });
     // Per-seat agents, even for one model on two seats.
     await until(() => session.actor.projectionSource().status === "hand_in_progress");
@@ -217,6 +219,40 @@ describe("AI lineup: runs", () => {
     await until(() => actor().projectionSource().seats[1]!.occupant?.kind === "ai", 60_000);
     expect(actor().projectionSource().seats[1]!.occupant).toMatchObject({ kind: "ai", modelId: "anthropic/claude-fable-5.1" });
   }, 120_000);
+});
+
+describe("session cap guidance (production 2026-10-18: Frontier games ended in hand 1 at a $0.12 cap)", () => {
+  it("the quote gives a minimum and suggested cap; a cap below the minimum is refused before any request", async () => {
+    const a = await startArena({ key: "sk-or-v1-test-not-used" });
+    expect((await a.save(frontier())).status).toBe(200);
+    const q = (await a.call("GET", "/api/quote?hands=10&maxUsd=0.12")).body as unknown as Quote;
+    const guide = q.capGuide!;
+    expect(guide.largestRequestModel).toBe("Claude Fable 5.1");
+    expect(guide.minimumUsd).toBeGreaterThan(0.12);
+    expect(guide.suggestedUsd).toBeGreaterThan(guide.minimumUsd);
+    const r = await a.call("POST", "/api/control/start", { mode: "live", hands: 10, maxUsd: 0.12, quoteId: q.quoteId, confirmation: "START LIVE SESSION" });
+    expect(r.status).toBe(409);
+    expect(String(r.body.error)).toMatch(/would end this game during the first hand.*Claude Fable 5\.1.*Use at least \$/);
+    expect(a.server.started.live).toBe(0);
+    // Budget lineup: the old small caps still work.
+    expect((await a.save(lineupFromPreset(registry, "budget"))).status).toBe(200);
+    const qb = (await a.call("GET", "/api/quote?hands=10&maxUsd=0.05")).body as unknown as Quote;
+    expect(qb.capGuide!.minimumUsd).toBeLessThanOrEqual(0.05);
+  });
+
+  it("at the minimum cap, a full hand of worst-case reservations settled at typical cost never runs out", () => {
+    const lineup = resolveLineup(registry, frontier(), { promptTokens: estimatePromptSize(registry.defaultSeats()) }).lineup!;
+    const guide = capGuidance(lineup.seats, lineup.maxPerDecisionUsd, 1, 5);
+    const rows = estimates(lineup.seats, lineup.maxPerDecisionUsd);
+    const budget = new BudgetManager({ totalUsd: 5, maxPerDecisionUsd: lineup.maxPerDecisionUsd, sessionCapUsd: guide.minimumUsd });
+    // One hand: 11 decisions around the table, each reserving its worst case and costing a typical decision.
+    for (let i = 0; i < 11; i++) {
+      const row = rows[i % 6]!;
+      const r = budget.reserve(row.model.id, row.perRequest);
+      expect(r.ok, `decision ${i + 1} (${row.model.label})`).toBe(true);
+      if (r.ok) budget.settle(r.reservation, { reportedUsd: row.typical });
+    }
+  });
 });
 
 describe("roster", () => {

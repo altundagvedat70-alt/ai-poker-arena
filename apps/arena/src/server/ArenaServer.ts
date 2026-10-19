@@ -15,7 +15,7 @@ import {
   type Quote,
   type StartRequest,
 } from "@arena/protocol";
-import { LIMITS, runEstimate } from "../runs/shared";
+import { DECISIONS_PER_HAND, LIMITS, estimates, runEstimate } from "../runs/shared";
 import { LineupService } from "./lineup";
 import { probeModel, PROBE_CONFIRMATION_PHRASE } from "./probe";
 import { ArenaSession } from "./ArenaSession";
@@ -557,6 +557,7 @@ export class ArenaServer {
     this.quotes.set(quoteId, { hands, maxUsd, expiresAt, lineupHash: lineup.hash });
     const ledger = this.ledger().snapshot();
     const estimate = runEstimate(lineup.seats, hands, lineup.maxPerDecisionUsd);
+    const capGuide = capGuidance(lineup.seats, lineup.maxPerDecisionUsd, hands, ledger.remainingUsd);
     return {
       quoteId,
       hands,
@@ -565,6 +566,7 @@ export class ArenaServer {
       keyConfigured: Boolean(this.o.apiKey()),
       estimate: { typicalUsd: round(estimate.typicalUsd), worstCaseUsd: round(estimate.worstCaseUsd), perDecisionCapUsd: lineup.maxPerDecisionUsd },
       ledger: { spentUsd: round(ledger.spentUsd), totalUsd: ledger.totalUsd, remainingUsd: round(ledger.remainingUsd) },
+      capGuide,
       lineup: { hash: lineup.hash, preset: lineup.settings.preset, decisionTimeoutMs: lineup.decisionTimeoutMs, seats: evaluation.seats },
       liveReady: resolved.lineup !== null && resolved.liveReady,
       issues: resolved.issues.map((i) => (i.seat === null ? i.message : `Seat ${i.seat + 1}: ${i.message}`)),
@@ -602,6 +604,12 @@ export class ArenaServer {
       if (!apiKey) return this.json(res, 409, { error: "OPENROUTER_API_KEY is not configured on the arena server" });
       const remaining = this.ledger().snapshot().remainingUsd;
       if (request.maxUsd > remaining) return this.json(res, 409, { error: `the cap exceeds the ledger's remaining $${remaining.toFixed(4)}` });
+      const guide = capGuidance(lineup.seats, lineup.maxPerDecisionUsd, request.hands, remaining);
+      if (request.maxUsd < guide.minimumUsd) {
+        return this.json(res, 409, {
+          error: `a $${request.maxUsd} cap would end this game during the first hand: each request first reserves its worst case (up to $${guide.largestRequestUsd.toFixed(4)} for ${guide.largestRequestModel}). Use at least $${guide.minimumUsd} (suggested $${guide.suggestedUsd} for ${request.hands} hands).`,
+        });
+      }
       maxUsd = request.maxUsd;
     } else {
       maxUsd = LIMITS.budgetUsd; // practice costs nothing; the cap only bounds the mock's accounting
@@ -692,6 +700,24 @@ export class ArenaServer {
     res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
     res.end(JSON.stringify(body));
   }
+}
+
+/**
+ * Session cap guidance for a lineup. A request is sent only if its worst case still fits
+ * the session cap, so the cap must leave room for the priciest seat's worst-case request
+ * on top of what the game spends: minimum = one typical hand + that request; suggested =
+ * the typical cost of all hands with a 25% margin + that request (whole cents, at most
+ * the ledger's remainder).
+ */
+export function capGuidance(seats: Parameters<typeof estimates>[0], maxPerDecisionUsd: number, hands: number, remainingUsd: number) {
+  const rows = estimates(seats, maxPerDecisionUsd);
+  const largest = rows.reduce((a, r) => (r.perRequest > a.perRequest ? r : a));
+  const largestRequestUsd = Math.min(largest.perRequest, maxPerDecisionUsd);
+  const typicalPerHand = (rows.reduce((a, r) => a + r.typical, 0) / rows.length) * DECISIONS_PER_HAND;
+  const cents = (usd: number) => Math.ceil(usd * 100) / 100;
+  const minimumUsd = cents(typicalPerHand + largestRequestUsd);
+  const suggestedUsd = Math.min(cents(typicalPerHand * hands * 1.25 + largestRequestUsd), Math.floor(remainingUsd * 100) / 100);
+  return { minimumUsd, suggestedUsd: Math.max(suggestedUsd, minimumUsd), largestRequestUsd: round(largestRequestUsd), largestRequestModel: largest.model.label };
 }
 
 function round(usd: number): number {

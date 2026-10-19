@@ -446,6 +446,14 @@ export const QuoteSchema = z
     ledger: z.object({ spentUsd: z.number(), totalUsd: z.number(), remainingUsd: z.number() }).strict(),
     /** The lineup this quote is for; a live start is refused if the lineup changes. */
     lineup: z.object({ hash: z.string(), preset: z.string().nullable(), decisionTimeoutMs: z.number().int(), seats: z.array(SeatEstimateSchema) }).strict().optional(),
+    /**
+     * Session cap guidance. Each request reserves its worst case before it is sent, so a
+     * cap below `minimumUsd` ends the game during the first hand.
+     */
+    capGuide: z
+      .object({ minimumUsd: z.number(), suggestedUsd: z.number(), largestRequestUsd: z.number(), largestRequestModel: z.string() })
+      .strict()
+      .optional(),
     /** The lineup can be played live (every seat available and within the per-decision cap). */
     liveReady: z.boolean().optional(),
     issues: z.array(z.string()).optional(),
