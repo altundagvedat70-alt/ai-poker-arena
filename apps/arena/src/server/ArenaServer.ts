@@ -18,12 +18,13 @@ import {
 import { DECISIONS_PER_HAND, LIMITS, estimates, runEstimate } from "../runs/shared";
 import { LineupService } from "./lineup";
 import { probeModel, PROBE_CONFIRMATION_PHRASE } from "./probe";
+import { listReviewRuns, reviewRun } from "./review";
 import { ArenaSession } from "./ArenaSession";
 import { handDetail, listHands } from "./history";
 import type { TableLease } from "./ownership";
 import { PlayerAuth, validDisplayName, type PlayerIdentity } from "./players";
 import { projectForSeat } from "@arena/projector";
-import type { ActionIntent, ClientMessage, ServerMessage } from "@arena/protocol";
+import type { ActionIntent, ClientMessage, DecisionInsight, Reveal, ServerMessage } from "@arena/protocol";
 import { SpectatorHub } from "./SpectatorHub";
 
 /*
@@ -42,6 +43,8 @@ import { SpectatorHub } from "./SpectatorHub";
  *   POST /api/lineup/evaluate        operator: estimate and check unsaved lineup settings (saves nothing)
  *   POST /api/lineup/catalog         operator: re-check the OpenRouter catalog now (public, free)
  *   POST /api/control/probe          operator: one decision from one model on a sample hand (live: billable, confirmed)
+ *   GET  /api/review[?limit]         operator: finished games (owner review)
+ *   GET  /api/review/:runId          operator: one finished game: every card, every decision's reasoning, stats
  *
  * Operator routes need `Authorization: Bearer <ARENA_OPERATOR_TOKEN>`. The web
  * app's server holds that token and proxies; browsers never see it. Without a
@@ -96,6 +99,12 @@ export class ArenaServer {
   private session: ArenaSession | null = null;
   private readonly quotes = new Map<string, { hands: number; maxUsd: number; expiresAt: number; lineupHash: string }>();
   private lineupService: LineupService | null = null;
+  /** This run's AI decisions with rationale and reasoning, for the owner's insight channel. */
+  private insights: DecisionInsight[] = [];
+  /** Insights already sent, per owner socket. */
+  private readonly insightsSent = new Map<WebSocket, number>();
+  /** Users who held or requested a seat in this run: no reveal for them until the next run. */
+  private readonly seatedThisRun = new Set<string>();
   private http: Server | null = null;
   private wss: WebSocketServer | null = null;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
@@ -272,6 +281,7 @@ export class ArenaServer {
       const identity = this.playerSockets.get(ws);
       if (!identity) return;
       this.playerSockets.delete(ws);
+      this.insightsSent.delete(ws);
       // Disconnected only when this user has no other open connection (another tab).
       if (![...this.playerSockets.values()].some((p) => p.userId === identity.userId)) this.session?.actor.setConnected(identity.userId, false);
     };
@@ -304,6 +314,8 @@ export class ArenaServer {
     const info = actor ? actor.humanSeatInfo(userId) : null;
     const seat = info?.seat ?? null;
     const turn = actor?.openTurn && seat !== null && actor.openTurn.seat === seat ? actor.openTurn : null;
+    if (s && (seat !== null || (info?.pendingSeat ?? null) !== null)) this.seatedThisRun.add(userId);
+    const insight = this.insightAccess(userId);
     const message: ServerMessage = {
       type: "you",
       displayName: identity.displayName,
@@ -316,8 +328,38 @@ export class ArenaServer {
       // Their own seat only: hole cards and legal actions of no one else.
       view: actor && seat !== null && info?.phase !== "reserved" ? projectForSeat(actor.projectionSource(), seat) : null,
       turn: turn ? { turnId: turn.turnId, deadlineAt: turn.deadlineAt, serverNow: Date.now() } : null,
+      ...(insight.eligible ? { reveal: insight.allowed && actor ? this.reveal(actor) : null, revealOff: insight.reason } : {}),
     };
-    for (const [ws] of sockets) this.direct(ws, message);
+    for (const [ws] of sockets) {
+      this.direct(ws, message);
+      // Rationale and reasoning: everything from this run the socket has not had yet.
+      if (insight.allowed) {
+        const sent = this.insightsSent.get(ws) ?? 0;
+        if (sent < this.insights.length) {
+          this.direct(ws, { type: "insight", insights: this.insights.slice(sent) });
+          this.insightsSent.set(ws, this.insights.length);
+        }
+      }
+    }
+  }
+
+  /**
+   * Owner insight: every seat's hole cards and each AI decision's reasoning, live.
+   * Only for the owner (owner access mode), only while watching: once the owner holds or
+   * requests a seat in a run, it stays off until that run ends (no peeking at opponents).
+   * Spectator broadcasts and the agents' views never carry any of it.
+   */
+  private insightAccess(userId: string): { eligible: boolean; allowed: boolean; reason: string | null } {
+    const eligible = this.o.access?.mode === "owner" && userId === "owner";
+    if (!eligible) return { eligible: false, allowed: false, reason: null };
+    if (this.seatedThisRun.has(userId)) return { eligible, allowed: false, reason: "Hidden: you took a seat in this game. Everything is in the review afterwards." };
+    return { eligible, allowed: true, reason: null };
+  }
+
+  private reveal(actor: ArenaSession["actor"]): Reveal | null {
+    const src = actor.projectionSource();
+    if (!src.handId) return null;
+    return { handId: src.handId, handNo: src.handNo, seats: src.seats.flatMap((x) => (x.dealtIn && x.holeCards ? [{ seat: x.seat, cards: x.holeCards }] : [])) };
   }
 
   private playerCommand(ws: WebSocket, msg: Exclude<ClientMessage, { type: "resume" | "ping" | "auth" }>): void {
@@ -342,6 +384,7 @@ export class ArenaServer {
           break;
         }
         const r = actor.requestSeat(msg.seat, { kind: "human", userId, displayName: identity.displayName });
+        if (r.ok) this.seatedThisRun.add(userId);
         result = r.ok ? { ok: true, error: null } : { ok: false, error: r.reason };
         break;
       }
@@ -445,7 +488,7 @@ export class ArenaServer {
         seq: this.hub.lastSeq,
       });
     }
-    if (!path.startsWith("/api/quote") && !path.startsWith("/api/control/") && !path.startsWith("/api/internal/") && !path.startsWith("/api/lineup"))
+    if (!path.startsWith("/api/quote") && !path.startsWith("/api/control/") && !path.startsWith("/api/internal/") && !path.startsWith("/api/lineup") && !path.startsWith("/api/review"))
       return this.json(res, 404, { error: "not found" });
     if (!this.authorized(req)) return this.json(res, 403, { error: "operator token required" });
 
@@ -498,6 +541,20 @@ export class ArenaServer {
       }
     }
 
+    if (req.method === "GET" && path.startsWith("/api/review")) {
+      if (!this.o.db) return this.json(res, 404, { error: "reviews need persistence (no database)" });
+      // Never the game in progress: no peeking at hidden cards mid-game.
+      const active = this.session && !this.session.finished ? this.session.runInfo.runId : null;
+      if (path === "/api/review") {
+        const limit = Math.min(Math.max(Number(url.searchParams.get("limit") ?? 30) || 30, 1), 100);
+        return this.json(res, 200, { runs: await listReviewRuns(this.o.db, { limit, exclude: active }) });
+      }
+      const runId = decodeURIComponent(path.slice("/api/review/".length));
+      if (!/^[a-z]+-\d{6,20}$/.test(runId)) return this.json(res, 400, { error: "invalid game id" });
+      if (runId === active) return this.json(res, 409, { error: "this game is still being played; review it when it ends" });
+      const review = await reviewRun(this.o.db, runId);
+      return review ? this.json(res, 200, review) : this.json(res, 404, { error: "no finished hands for this game" });
+    }
     if (path === "/api/lineup" || path === "/api/lineup/catalog" || path === "/api/lineup/evaluate") {
       const active = Boolean(this.session && !this.session.finished);
       if (req.method === "GET" && path === "/api/lineup") return this.json(res, 200, await this.lineups.state(active));
@@ -617,6 +674,9 @@ export class ArenaServer {
     const runId = `${request.mode}-${Date.now()}`;
     const pacing = this.o.pacing ?? { minThinkDisplayMs: 900, interHandMs: 4_000, practiceLatencyMs: 350 };
     this.hub.resetRunHistory();
+    this.insights = [];
+    this.insightsSent.clear();
+    this.seatedThisRun.clear();
     const session = await ArenaSession.create(
       {
         runId,
@@ -644,6 +704,10 @@ export class ArenaServer {
         },
         handResult: (result) => this.hub.publish({ type: "hand_result", runId, result }),
         transition: () => this.pushAllPlayers(),
+        insight: (insight) => {
+          this.insights.push(insight); // at most ~11 per hand, 100 hands per run
+          this.pushAllPlayers();
+        },
       },
     );
     this.session = session;

@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import { AgentTelemetry, BudgetManager, type AgentDecision, type ModelConfig, type ResolvedLineup } from "@arena/ai";
 import { startMockOpenRouter, type MockOpenRouter } from "@arena/mock-openrouter";
 import { projectForAgent, projectForSpectator, visibleTo } from "@arena/projector";
-import type { DecisionSummary, EventEnvelope, HandResult, RosterEntry, RunInfo, RunMode, RunPhase, SpectatorView } from "@arena/protocol";
+import type { DecisionInsight, DecisionSummary, EventEnvelope, HandResult, RosterEntry, RunInfo, RunMode, RunPhase, SpectatorView } from "@arena/protocol";
 import type { ArenaDb } from "@arena/db";
 import { AgentManager } from "../agents/AgentManager";
 import { HandRecorder } from "../recording/HandRecorder";
@@ -36,6 +36,8 @@ export interface SessionListener {
   handResult(result: HandResult): void;
   /** A transition's events were published (players' private views refresh here). */
   transition?(): void;
+  /** One AI decision with its rationale and reasoning text: private, for the owner's insight channel only. */
+  insight?(insight: DecisionInsight): void;
 }
 
 export interface SessionOptions {
@@ -376,6 +378,22 @@ export class ArenaSession {
       costUsd: r.reportedCostUsd ?? r.estimatedCostUsd,
       costKind: r.reportedCostUsd !== null ? "reported" : r.estimatedCostUsd !== null ? "estimated" : null,
       errorClass: r.errorClass,
+    });
+    const i = decision.intent;
+    this.listener.insight?.({
+      runId: this.o.runId,
+      handNo: this.handNo,
+      handId: r.handId,
+      seat: r.seat,
+      modelId: r.modelId,
+      label: this.roster[r.seat]?.label ?? r.modelId,
+      street: r.street,
+      action: "amount" in i && typeof i.amount === "number" ? `${i.kind} ${i.amount}` : i.kind,
+      source: decision.source,
+      latencyMs: r.latencyMs,
+      costUsd: r.reportedCostUsd ?? r.estimatedCostUsd,
+      rationale: r.publicRationale.slice(0, 600),
+      reasoning: r.reasoningText,
     });
   }
 

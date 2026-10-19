@@ -237,6 +237,8 @@ export const aiDecisions = pgTable(
     notes: jsonb("notes"),
     /** The model's stated rationale: generated text, not internal reasoning. Published only after the hand. */
     publicRationale: text("public_rationale"),
+    /** The model's reasoning text when the provider returned it (owner review only; may mention its own cards). */
+    reasoningText: text("reasoning_text"),
     generationId: text("generation_id"),
     servedModel: text("served_model"),
     provider: text("provider"),

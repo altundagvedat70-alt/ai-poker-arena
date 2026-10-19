@@ -75,7 +75,19 @@ export async function startMockOpenRouter(options: MockOptions): Promise<MockOpe
         id: `gen-mock-${r.n}`,
         model: extra.model ?? r.model,
         provider: "MockProvider",
-        choices: [{ message: { role: "assistant", content }, finish_reason: extra.finish ?? "stop" }],
+        choices: [
+          {
+            message: {
+              role: "assistant",
+              content,
+              // Like a reasoning model: reasoning text when the request does not exclude it.
+              ...((r.body as { reasoning?: { exclude?: boolean } }).reasoning && !(r.body as { reasoning?: { exclude?: boolean } }).reasoning!.exclude
+                ? { reasoning: "Practice stand-in: no model was called. A legal action was picked at random from the options in the prompt." }
+                : {}),
+            },
+            finish_reason: extra.finish ?? "stop",
+          },
+        ],
         usage: {
           prompt_tokens: Math.ceil(JSON.stringify(r.body.messages).length / 4),
           completion_tokens: 40,
@@ -152,7 +164,7 @@ export function playLegal(prompt: string, style: "passive" | "aggressive" | "ran
   const opts = line.split(" | ");
   const has = (p: string) => opts.find((o) => o.startsWith(p));
   const range = /(raise to|bet) \[([\d,]+) … ([\d,]+)\]/.exec(line);
-  const choice = (action: string, amount: number | null = null) => ({ action, amount, public_rationale: `Mock ${style} play.` });
+  const choice = (action: string, amount: number | null = null) => ({ action, amount, public_rationale: `Practice stand-in (${style}): ${action}${amount !== null ? ` ${amount}` : ""}.` });
   const r = style === "passive" ? 0.5 : style === "aggressive" ? 0.95 : rand();
   if (r > 0.9 && range) return choice(range[1] === "bet" ? "bet" : "raise", num(range[2]!));
   if (r > 0.97 && has("all_in")) return choice("all_in");

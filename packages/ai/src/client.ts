@@ -39,6 +39,8 @@ export interface ChatSuccess {
   servedModel: string | null;
   provider: string | null;
   content: string | null;
+  /** The model's reasoning text, when the provider returns it (`message.reasoning` or `reasoning_details`). */
+  reasoning: string | null;
   finishReason: string | null;
   usage: ChatUsage | null;
 }
@@ -149,7 +151,7 @@ export class OpenRouterClient {
     }
     if (!body) return failure("malformed_response", response.status, "Response body is not JSON", elapsed());
 
-    const choice = (body.choices as { message?: { content?: unknown }; finish_reason?: unknown }[] | undefined)?.[0];
+    const choice = (body.choices as { message?: { content?: unknown; reasoning?: unknown; reasoning_details?: unknown }; finish_reason?: unknown }[] | undefined)?.[0];
     const content = choice?.message?.content;
     return {
       ok: true,
@@ -158,10 +160,26 @@ export class OpenRouterClient {
       servedModel: typeof body.model === "string" ? body.model : null,
       provider: typeof body.provider === "string" ? body.provider : null,
       content: typeof content === "string" ? content : null,
+      reasoning: reasoningText(choice?.message),
       finishReason: typeof choice?.finish_reason === "string" ? choice.finish_reason : null,
       usage,
     };
   }
+}
+
+/** Reasoning text from a reply: plain `reasoning`, else the text or summary of `reasoning_details` (encrypted parts are skipped). */
+export function reasoningText(message: { reasoning?: unknown; reasoning_details?: unknown } | undefined): string | null {
+  const MAX = 8_000;
+  if (typeof message?.reasoning === "string" && message.reasoning.trim()) return message.reasoning.trim().slice(0, MAX);
+  if (Array.isArray(message?.reasoning_details)) {
+    const parts = message.reasoning_details.flatMap((d) => {
+      const x = d as { text?: unknown; summary?: unknown };
+      return typeof x.text === "string" ? [x.text] : typeof x.summary === "string" ? [x.summary] : [];
+    });
+    const text = parts.join("\n").trim();
+    if (text) return text.slice(0, MAX);
+  }
+  return null;
 }
 
 function failure(errorClass: ErrorClass, status: number | null, message: string, latencyMs: number, retryAfterSec: number | null = null): ChatFailure {

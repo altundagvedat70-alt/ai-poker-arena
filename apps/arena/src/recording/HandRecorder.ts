@@ -201,6 +201,7 @@ export class HandRecorder implements TableListener {
         reservedUsd: r.reservedUsd,
         notes: r.notes,
         publicRationale: r.publicRationale,
+        reasoningText: r.reasoningText,
         generationId: r.generationId,
         servedModel: r.servedModel,
         provider: r.provider,

@@ -315,6 +315,36 @@ export const DecisionSummarySchema = z
   .strict();
 export type DecisionSummary = z.infer<typeof DecisionSummarySchema>;
 
+/**
+ * Owner insight (owner access mode, owner watching only): one AI decision with the
+ * model's stated rationale and, when the provider returned it, its reasoning text.
+ * Never broadcast; never sent while the owner is (or was, this run) seated.
+ */
+export const DecisionInsightSchema = z
+  .object({
+    runId: z.string(),
+    handNo: z.number().int(),
+    handId: z.string(),
+    seat: SeatNoSchema,
+    modelId: z.string(),
+    label: z.string(),
+    street: z.string(),
+    action: z.string(),
+    source: ActionSourceSchema,
+    latencyMs: z.number(),
+    costUsd: z.number().nullable(),
+    rationale: z.string(),
+    reasoning: z.string().nullable(),
+  })
+  .strict();
+export type DecisionInsight = z.infer<typeof DecisionInsightSchema>;
+
+/** Every seat's hole cards in the hand in progress (owner watching only; see DecisionInsight). */
+export const RevealSchema = z
+  .object({ handId: z.string().nullable(), handNo: z.number().int(), seats: z.array(z.object({ seat: SeatNoSchema, cards: HoleCards }).strict()) })
+  .strict();
+export type Reveal = z.infer<typeof RevealSchema>;
+
 /** A completed hand, from its public events. */
 export const HandResultSchema = z
   .object({
@@ -371,8 +401,13 @@ export const ServerMessageSchema = z.discriminatedUnion("type", [
       canSeat: z.boolean(),
       view: SeatViewSchema.nullable(),
       turn: z.object({ turnId: z.string(), deadlineAt: z.number(), serverNow: z.number() }).strict().nullable(),
+      /** Owner watching (not seated this run): every seat's cards. Null otherwise. */
+      reveal: RevealSchema.nullable().optional(),
+      /** Why the reveal is off, when the owner could otherwise see it (e.g. seated this game). */
+      revealOff: z.string().nullable().optional(),
     })
     .strict(),
+  z.object({ type: z.literal("insight"), insights: z.array(DecisionInsightSchema) }).strict(),
   z
     .object({
       type: z.literal("command_result"),
@@ -387,9 +422,9 @@ export const ServerMessageSchema = z.discriminatedUnion("type", [
 ]);
 export type ServerMessage = z.infer<typeof ServerMessageSchema>;
 /** Messages that carry a sequence number (the spectator stream). */
-export type SequencedMessage = Exclude<ServerMessage, { type: "hello" | "you" | "command_result" | "session_ended" }>;
+export type SequencedMessage = Exclude<ServerMessage, { type: "hello" | "you" | "command_result" | "session_ended" | "insight" }>;
 /** Messages for one connection only, outside the sequenced stream. */
-export type DirectMessage = Extract<ServerMessage, { type: "hello" | "you" | "command_result" | "session_ended" }>;
+export type DirectMessage = Extract<ServerMessage, { type: "hello" | "you" | "command_result" | "session_ended" | "insight" }>;
 
 /** What a player may ask to do (only on an authenticated connection). */
 export const PlayerIntentSchema = z.discriminatedUnion("kind", [
@@ -461,6 +496,94 @@ export const QuoteSchema = z
   })
   .strict();
 export type Quote = z.infer<typeof QuoteSchema>;
+
+/* ── Owner review (owner-only: every card, every decision's reasoning) ───── */
+
+export const ReviewRunSummarySchema = z
+  .object({
+    runId: z.string(),
+    mode: z.enum(["practice", "live", "other"]),
+    startedAt: z.string(),
+    endedAt: z.string(),
+    hands: z.number().int(),
+    decisions: z.number().int(),
+    fallbacks: z.number().int(),
+    costUsd: z.number(),
+    players: z.array(z.string()),
+  })
+  .strict();
+export type ReviewRunSummary = z.infer<typeof ReviewRunSummarySchema>;
+
+export const ReviewPlayerStatsSchema = z
+  .object({
+    key: z.string(),
+    label: z.string(),
+    modelId: z.string().nullable(),
+    seats: z.array(SeatNoSchema),
+    hands: z.number().int(),
+    vpip: z.number().int(),
+    pfr: z.number().int(),
+    sawFlop: z.number().int(),
+    showdowns: z.number().int(),
+    showdownWins: z.number().int(),
+    net: z.number().int(),
+    decisions: z.number().int(),
+    fallbacks: z.number().int(),
+    avgLatencyMs: z.number().nullable(),
+    costUsd: z.number(),
+    actions: z.object({ fold: z.number().int(), check: z.number().int(), call: z.number().int(), bet: z.number().int(), raise: z.number().int(), all_in: z.number().int() }).strict(),
+  })
+  .strict();
+export type ReviewPlayerStats = z.infer<typeof ReviewPlayerStatsSchema>;
+
+export const ReviewActionSchema = z
+  .object({
+    street: z.string(),
+    seat: SeatNoSchema,
+    label: z.string(),
+    action: z.string(),
+    /** The seat's street total after the action (the "to" amount of a bet or raise). */
+    streetBet: z.number().int(),
+    chipsAdded: z.number().int(),
+    allIn: z.boolean(),
+    source: z.string(),
+    decision: z
+      .object({
+        rationale: z.string(),
+        reasoning: z.string().nullable(),
+        latencyMs: z.number().nullable(),
+        costUsd: z.number().nullable(),
+        attempts: z.number().int(),
+        errorClass: z.string().nullable(),
+      })
+      .strict()
+      .nullable(),
+  })
+  .strict();
+export type ReviewAction = z.infer<typeof ReviewActionSchema>;
+
+export const ReviewHandSchema = z
+  .object({
+    handId: z.string(),
+    handNo: z.number().int(),
+    board: z.array(CardSchema),
+    totalPot: z.number().int(),
+    buttonSeat: SeatNoSchema.nullable(),
+    winners: z.array(z.object({ seat: SeatNoSchema, amount: z.number().int(), handRank: z.string().nullable() }).strict()),
+    seats: z.array(
+      z
+        .object({ seat: SeatNoSchema, label: z.string(), modelId: z.string().nullable(), cards: z.array(CardSchema), startStack: z.number().int(), net: z.number().int(), showdown: z.boolean() })
+        .strict(),
+    ),
+    actions: z.array(ReviewActionSchema),
+  })
+  .strict();
+export type ReviewHand = z.infer<typeof ReviewHandSchema>;
+
+export const ReviewRunSchema = z
+  .object({ run: ReviewRunSummarySchema, players: z.array(ReviewPlayerStatsSchema), hands: z.array(ReviewHandSchema) })
+  .strict();
+export type ReviewRun = z.infer<typeof ReviewRunSchema>;
 
 /* ── Saved hand history (public: GET /api/hands, GET /api/hands/:id) ───── */
 

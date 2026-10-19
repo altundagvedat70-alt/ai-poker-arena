@@ -1,18 +1,36 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { HandDetailSchema, HandSummarySchema, type HandDetail, type HandResult, type HandSummary, type LiveStatus, type RosterEntry, type SpectatorView } from "@arena/protocol";
+import { HandDetailSchema, HandSummarySchema, type DecisionInsight, type HandDetail, type HandResult, type HandSummary, type LiveStatus, type RosterEntry, type SpectatorView } from "@arena/protocol";
 import { sigilFor } from "@/lib/live/sigil";
 import { chips, seconds, signedChips, usd } from "@/lib/live/format";
 import type { LogEntry } from "@/lib/live/reducer";
 import { PlayingCard, Sigil } from "./primitives";
 
-type Tab = "log" | "models" | "hands";
+type Tab = "log" | "thinking" | "models" | "hands";
 
-export function Rail({ log, roster, status, hands, view, runId }: { log: LogEntry[]; roster: RosterEntry[]; status: LiveStatus | null; hands: HandResult[]; view: SpectatorView | null; runId: string | null }) {
+export function Rail({
+  log,
+  roster,
+  status,
+  hands,
+  view,
+  runId,
+  thinking,
+}: {
+  log: LogEntry[];
+  roster: RosterEntry[];
+  status: LiveStatus | null;
+  hands: HandResult[];
+  view: SpectatorView | null;
+  runId: string | null;
+  /** Owner only: each AI decision's rationale and reasoning, or why it is hidden. Undefined for everyone else. */
+  thinking?: { insights: DecisionInsight[]; off: string | null };
+}) {
   const [tab, setTab] = useState<Tab>("log");
   const tabs: { id: Tab; label: string }[] = [
     { id: "log", label: "Live log" },
+    ...(thinking ? [{ id: "thinking" as const, label: "Thinking" }] : []),
     { id: "models", label: "Models" },
     { id: "hands", label: "Hands" },
   ];
@@ -28,6 +46,7 @@ export function Rail({ log, roster, status, hands, view, runId }: { log: LogEntr
       </div>
       <div className="rail__panel" role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`}>
         {tab === "log" && <LogPanel log={log} />}
+        {tab === "thinking" && thinking && <ThinkingPanel insights={thinking.insights} off={thinking.off} />}
         {tab === "models" && <ModelsPanel roster={roster} status={status} view={view} />}
         {tab === "hands" && (
           <>
@@ -282,3 +301,35 @@ function SavedHands({ refreshKey }: { refreshKey: string }) {
     </section>
   );
 }
+
+/** Owner only: why each model acted as it did, newest first (rationale, plus reasoning text where the provider returned it). */
+function ThinkingPanel({ insights, off }: { insights: DecisionInsight[]; off: string | null }) {
+  if (off) return <p className="thinking__off" data-testid="thinking-off">{off}</p>;
+  if (insights.length === 0) return <p className="thinking__off">Each AI decision appears here with the model&apos;s reasoning as it is made.</p>;
+  const ordered = [...insights].reverse();
+  return (
+    <ol className="thinking" data-testid="thinking">
+      {ordered.map((i, k) => (
+        <li key={`${i.handId}-${i.seat}-${i.street}-${ordered.length - k}`} className="thinking__item" data-testid="thinking-item">
+          <div className="thinking__head">
+            <span className="thinking__seat num">S{i.seat}</span>
+            <strong>{i.label}</strong>
+            <span className="thinking__action">{i.action.replace("_", " ")}</span>
+            <span className="thinking__meta num">
+              #{i.handNo} {i.street} · {(i.latencyMs / 1000).toFixed(1)} s{i.costUsd ? ` · $${i.costUsd.toFixed(4)}` : ""}
+            </span>
+          </div>
+          {i.source !== "model" && i.source !== "corrected" && <span className="badge badge--warn">{i.source.replace("_", " ")}</span>}
+          {i.rationale && <p className="thinking__why">{i.rationale}</p>}
+          {i.reasoning && (
+            <details className="thinking__reasoning">
+              <summary>Full reasoning</summary>
+              <p>{i.reasoning}</p>
+            </details>
+          )}
+        </li>
+      ))}
+    </ol>
+  );
+}
+

@@ -2,7 +2,7 @@ import { inspect } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startMockOpenRouter, type Behavior, type MockOpenRouter } from "@arena/mock-openrouter";
 import type { AgentView } from "@arena/protocol";
-import { AgentTelemetry, BudgetManager, ModelRegistry, OpenRouterClient, PokerAgent, buildUserMessage } from "../src";
+import { AgentTelemetry, BudgetManager, ModelRegistry, OpenRouterClient, PokerAgent, buildUserMessage, reasoningText } from "../src";
 import models from "../../../config/models.json";
 
 const KEY = "fake-test-key-0000";
@@ -59,7 +59,7 @@ describe("PokerAgent", () => {
     expect(req.model).toBe("anthropic/claude-haiku-5.5");
     expect(req.response_format).toMatchObject({ type: "json_schema", json_schema: { name: "poker_action", strict: true } });
     expect(req.provider).toEqual({ require_parameters: true, allow_fallbacks: true, data_collection: "deny" });
-    expect(req.reasoning).toEqual({ exclude: true });
+    expect(req.reasoning).toEqual({ exclude: false }); // reasoning text is returned for owner review
     expect(req.plugins).toEqual([{ id: "response-healing" }]);
     expect(req).not.toHaveProperty("models"); // no model-level fallbacks
     expect(d.record).toMatchObject({ attempts: 1, reportedCostUsd: 0.00012, rated: true, provider: "MockProvider" });
@@ -74,13 +74,27 @@ describe("PokerAgent", () => {
     const client = new OpenRouterClient({ apiKey: KEY, baseUrl: mock.url });
     const deps = { client, budget: new BudgetManager({ totalUsd: 5, maxPerDecisionUsd: 0.02 }), telemetry: new AgentTelemetry(), timeoutMs: 3_000, dataCollection: "deny" as const };
     await new PokerAgent("agent-qwen", qwen, deps).decide(view, ctx);
-    expect(mock.requests.at(-1)!.body.reasoning).toEqual({ exclude: true, max_tokens: 512 });
+    expect(mock.requests.at(-1)!.body.reasoning).toEqual({ exclude: false, max_tokens: 512 });
   });
 
   it("rejects a model configured with both a reasoning effort and a budget", () => {
     const bad = structuredClone(models) as { models: { reasoning: Record<string, unknown> }[] };
     bad.models[0]!.reasoning = { supported: true, effort: "low", maxTokens: 256 };
     expect(() => ModelRegistry.fromJson(bad)).toThrow(/effort or reasoning.maxTokens/);
+  });
+
+  it("records the reasoning text a provider returns, and the public rationale", async () => {
+    script({ kind: "legal", style: "passive" });
+    const d = await agent().a.decide(view, ctx);
+    expect(d.record.reasoningText).toMatch(/Practice stand-in/);
+    expect(d.record.publicRationale).toMatch(/^Practice stand-in \(passive\)/);
+  });
+
+  it("reads reasoning from reasoning_details (text or summary) and skips encrypted parts", () => {
+    expect(reasoningText({ reasoning_details: [{ type: "reasoning.encrypted", data: "xx" }, { type: "reasoning.summary", summary: "Weak hand; fold." }] })).toBe("Weak hand; fold.");
+    expect(reasoningText({ reasoning: "  Pot odds are good.  " })).toBe("Pot odds are good.");
+    expect(reasoningText({ reasoning_details: [{ type: "reasoning.encrypted", data: "xx" }] })).toBeNull();
+    expect(reasoningText(undefined)).toBeNull();
   });
 
   it("accepts fenced JSON", async () => {

@@ -38,6 +38,46 @@ test("owner-only: everything redirects to login; a wrong passphrase is refused; 
   expect(guest.status()).toBe(403);
 });
 
+test("watching on an iPhone: every seat's cards and each model's reasoning, for the owner only", async ({ page, browser }) => {
+  await login(page);
+  await expect(page.getByTestId("connection")).toHaveText("Connected");
+  // A game left running (e.g. by an earlier failed run): stop it first.
+  if (await page.getByTestId("start").isDisabled()) {
+    await page.getByTestId("stop").click();
+    await expect(page.getByTestId("phase")).toHaveText(/finished/, { timeout: 120_000 });
+  }
+  await expect.poll(async () => page.getByTestId("start").isEnabled(), { timeout: 30_000 }).toBe(true);
+  await page.getByTestId("start").click();
+  await page.getByTestId("mode-practice").click();
+  await page.getByTestId("practice-hands").fill("3");
+  await page.getByTestId("start-practice").click();
+  await expect(page.getByTestId("phase")).toHaveText("running");
+  // Hidden cards appear face up for the watching owner (dashed outline).
+  await expect.poll(async () => page.locator("[data-testid^=peek-]").count(), { timeout: 60_000 }).toBeGreaterThan(1);
+  await page.getByRole("tab", { name: "Thinking" }).click();
+  await expect(page.getByTestId("thinking-item").first()).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByTestId("thinking")).toContainText("Practice stand-in");
+  await page.screenshot({ path: join(SHOTS, "deploy-safari-watch-reveal.png") });
+  // Signed out (another browser): the login page only, nothing of the table.
+  const anon = await browser.newPage();
+  await anon.goto("/");
+  await expect(anon).toHaveURL(/\/login$/);
+  await anon.close();
+  await expect(page.getByTestId("phase")).toHaveText(/finished/, { timeout: 120_000 });
+});
+
+test("review on an iPhone: the finished game with every card and decision", async ({ page }) => {
+  await login(page);
+  await page.goto("/review");
+  await page.locator("[data-testid^=review-run-]").first().click();
+  await expect(page.getByTestId("review-stats").locator("tbody tr")).toHaveCount(6);
+  for (let s = 0; s < 6; s++) await expect(page.getByTestId(`review-seat-1-${s}`).locator("[data-card]")).toHaveCount(2);
+  await expect(page.getByTestId("review-hand-1")).toContainText("Practice stand-in");
+  const fits = await page.evaluate(() => Math.max(...[...document.querySelectorAll<HTMLElement>(".review-hand, [data-testid=review-summary], .review-table-wrap")].map((e) => e.getBoundingClientRect().right)) <= window.innerWidth);
+  expect(fits).toBe(true);
+  await page.screenshot({ path: join(SHOTS, "deploy-safari-review.png") });
+});
+
 test("play on an iPhone: start practice, take a seat, private cards, bet sizing, reconnect, leave", async ({ page }) => {
   const sockets: { close: () => Promise<void> }[] = [];
   await page.routeWebSocket(/\/live$/, (ws) => {
@@ -61,6 +101,11 @@ test("play on an iPhone: start practice, take a seat, private cards, bet sizing,
   await page.getByTestId("pick-seat-0").click();
   await page.getByTestId("seat-confirm").click();
   await expect(page.getByTestId("player-status")).toContainText(/seat 1/);
+  // Seated in this game: no other seat's cards, and the Thinking tab says why.
+  await expect(page.locator("[data-testid^=peek-]")).toHaveCount(0);
+  await page.getByRole("tab", { name: "Thinking" }).click();
+  await expect(page.getByTestId("thinking-off")).toContainText("you took a seat in this game");
+  await page.getByRole("tab", { name: "Live log" }).click();
 
   // My turn: private cards and the betting controls.
   await page.getByTestId("action-bar").waitFor({ timeout: 90_000 });

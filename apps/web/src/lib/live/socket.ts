@@ -161,7 +161,7 @@ export class ArenaSocket {
       this.stats.invalid++;
       return;
     }
-    if (message.type === "you" || message.type === "command_result" || message.type === "session_ended") {
+    if (message.type === "you" || message.type === "command_result" || message.type === "session_ended" || message.type === "insight") {
       // Private to this connection, outside the sequenced stream.
       this.handlers.onMessage(message);
       return;

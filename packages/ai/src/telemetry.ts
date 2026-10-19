@@ -39,6 +39,8 @@ export interface DecisionRecord {
   /** Counts toward model comparisons: served by the requested model, no fallback. */
   rated: boolean;
   publicRationale: string;
+  /** The model's own reasoning text, when the provider returned it. May mention its own cards. */
+  reasoningText: string | null;
 }
 
 export interface ModelStats {

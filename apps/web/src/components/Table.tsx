@@ -37,6 +37,8 @@ interface TableProps {
   /** The signed-in player's own seat and private hole cards (from their seat projection only). */
   mySeat: number | null;
   myCards: [string, string] | null;
+  /** Owner watching (owner-only channel): every seat's hidden cards in the hand on screen. */
+  revealed?: Record<number, [string, string]> | null;
   serverOffsetMs: number;
   idleMessage: string | null;
   reducedMotion: boolean;
@@ -154,6 +156,7 @@ export function Table(props: TableProps) {
           bestCards={bestCards}
           mine={props.mySeat === s.seat && s.occupant?.kind === "human"}
           myCards={props.mySeat === s.seat && s.occupant?.kind === "human" ? props.myCards : null}
+          peek={props.revealed?.[s.seat] ?? null}
           dimShown={showdown && !winners.has(s.seat)}
           deadlineAt={acting === s.seat ? (view?.turnDeadlineAt ?? null) : null}
           serverOffsetMs={props.serverOffsetMs}
@@ -294,6 +297,8 @@ interface SeatProps {
   dimShown: boolean;
   mine: boolean;
   myCards: [string, string] | null;
+  /** Owner watching: this seat's hidden cards (owner-only channel). */
+  peek: [string, string] | null;
 }
 
 function Seat(p: SeatProps) {
@@ -323,7 +328,13 @@ function Seat(p: SeatProps) {
           ? s.shownCards.map((c) => <PlayingCard key={c} card={c} size="sm" highlight={p.winner && p.bestCards.has(c)} dim={p.dimShown} />)
           : p.myCards && s.hasCards
             ? p.myCards.map((c) => <PlayingCard key={c} card={c} size="md" />) // private: only this player's browser has them
-            : s.hasCards
+            : p.peek && s.hasCards
+              ? p.peek.map((c) => (
+                  <span key={c} className="peek" data-testid={`peek-${s.seat}`}>
+                    <PlayingCard card={c} size="sm" />
+                  </span>
+                )) // owner watching: hidden from everyone else
+              : s.hasCards
               ? [0, 1].map((i) => <CardBack key={i} size="sm" />)
               : null}
       </div>

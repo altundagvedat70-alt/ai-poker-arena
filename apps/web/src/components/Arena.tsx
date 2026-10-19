@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
-import { LIVE_CONFIRMATION_PHRASE, type HandResult, type ModelsState, type Quote, type SpectatorView } from "@arena/protocol";
+import { LIVE_CONFIRMATION_PHRASE, type DecisionInsight, type HandResult, type ModelsState, type Quote, type SpectatorView } from "@arena/protocol";
 import { AnimationQueue } from "@/lib/live/animation";
 import { chips, seconds, usd } from "@/lib/live/format";
 import { initialState, reduce } from "@/lib/live/reducer";
@@ -49,6 +49,8 @@ export function Arena({ wsUrl, accessMode = "open" }: { wsUrl: string; accessMod
   // Owner mode: the page only renders for a signed-in owner, so every connection authenticates.
   const authRef = useRef(accessMode === "owner");
   const [you, setYou] = useState<You | null>(null);
+  // Owner watching: each AI decision's reasoning for this run (owner-only channel).
+  const [insights, setInsights] = useState<DecisionInsight[]>([]);
   const [signInOpen, setSignInOpen] = useState(false);
   const [seatOpen, setSeatOpen] = useState(false);
   const [actionPending, setActionPending] = useState<string | null>(null);
@@ -112,6 +114,16 @@ export function Arena({ wsUrl, accessMode = "open" }: { wsUrl: string; accessMod
         if (message.type === "you") {
           setYou(message);
           setActionPending((p) => (p && message.turn?.turnId === p ? p : null));
+          return;
+        }
+        if (message.type === "insight") {
+          setInsights((prev) => {
+            const run = message.insights[0]?.runId;
+            const base = run && prev[0] && prev[0].runId !== run ? [] : prev;
+            const key = (i: DecisionInsight) => `${i.runId}|${i.handId}|${i.seat}|${i.street}|${i.action}|${i.latencyMs}`;
+            const seen = new Set(base.map(key));
+            return [...base, ...message.insights.filter((i) => !seen.has(key(i)))];
+          });
           return;
         }
         if (message.type === "command_result") {
@@ -278,6 +290,9 @@ export function Arena({ wsUrl, accessMode = "open" }: { wsUrl: string; accessMod
           <button className="btn" onClick={() => setModelsOpen(true)} disabled={busy} data-testid="models">
             Models
           </button>
+          <a className="btn" href="/review" data-testid="review-link">
+            Review
+          </a>
           <button className="btn" onClick={() => act("pause")} disabled={phase !== "running" || busy} data-testid="pause">
             Pause after hand
           </button>
@@ -321,6 +336,11 @@ export function Arena({ wsUrl, accessMode = "open" }: { wsUrl: string; accessMod
             actions={actions}
             mySeat={you?.seat ?? null}
             myCards={you?.view && you.view.handId && you.view.handId === displayed?.handId ? you.view.you.holeCards : null}
+            revealed={
+              you?.reveal && you.reveal.handId !== null && you.reveal.handId === displayed?.handId
+                ? Object.fromEntries(you.reveal.seats.map((x) => [x.seat, x.cards]))
+                : null
+            }
             serverOffsetMs={state.serverOffsetMs}
             idleMessage={idleMessage}
             reducedMotion={reducedMotion}
@@ -363,7 +383,15 @@ export function Arena({ wsUrl, accessMode = "open" }: { wsUrl: string; accessMod
             </div>
           </div>
         </div>
-        <Rail log={state.log} roster={roster} status={status} hands={state.hands} view={displayed} runId={run?.runId ?? null} />
+        <Rail
+          log={state.log}
+          roster={roster}
+          status={status}
+          hands={state.hands}
+          view={displayed}
+          runId={run?.runId ?? null}
+          {...(you && "revealOff" in you ? { thinking: { insights: insights.filter((i) => i.runId === run?.runId), off: you.revealOff ?? null } } : {})}
+        />
       </main>
 
       <div className="sr-only" aria-live="polite">

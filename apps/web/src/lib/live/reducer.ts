@@ -135,6 +135,7 @@ export function reduce(state: ArenaState, action: Action): ArenaState {
     case "you":
     case "command_result":
     case "session_ended":
+    case "insight":
       return state; // player state lives with the player panel, not the spectator log
     case "event": {
       // Only the last event of a server transition carries the view; earlier ones keep the previous view.

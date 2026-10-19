@@ -390,6 +390,7 @@ function emptyRecord(ctx: { tableId: string; handId: string; seat: number; state
     provider: null,
     rated: false,
     publicRationale: "",
+    reasoningText: null,
   };
 }
 

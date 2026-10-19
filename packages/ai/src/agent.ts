@@ -124,6 +124,7 @@ export class PokerAgent {
         }
 
         if (record.rawContent === null) record.rawContent = result.content;
+        record.reasoningText ??= result.reasoning;
         record.generationId ??= result.id;
         record.servedModel ??= result.servedModel;
         record.provider ??= result.provider;
@@ -178,7 +179,8 @@ export class PokerAgent {
       ...(m.reasoning.supported
         ? {
             reasoning: {
-              exclude: true,
+              // Returned (not excluded) so the owner can review it: reasoning tokens are billed either way.
+              exclude: false,
               ...(m.reasoning.effort ? { effort: m.reasoning.effort } : {}),
               ...(m.reasoning.maxTokens !== undefined ? { max_tokens: m.reasoning.maxTokens } : {}),
             },
@@ -241,6 +243,7 @@ export class PokerAgent {
       provider: null,
       rated: false,
       publicRationale: "",
+      reasoningText: null,
     };
   }
 }
