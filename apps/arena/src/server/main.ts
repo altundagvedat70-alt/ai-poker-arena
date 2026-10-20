@@ -4,6 +4,7 @@ import { ModelRegistry, fetchCatalog } from "@arena/ai";
 import { connect, runMigrations } from "@arena/db";
 import { recoverAfterRestart } from "../recording/recovery";
 import { openRouterKeySource } from "./apiKey";
+import { PostgresBudget } from "../accounting/PostgresBudget";
 import { ArenaServer } from "./ArenaServer";
 import { TableLease } from "./ownership";
 
@@ -99,6 +100,7 @@ if (lease && db) {
   const owned = lease;
   await owned.start({
     onAcquired: async () => {
+      await PostgresBudget.reconcileOrphans(handle.db, owned);
       const report = await recoverAfterRestart(handle.db, "arena restarted mid-hand", {
         ownerKey: TABLE_KEY,
         includeUnkeyed: TABLE_KEY === DEFAULT_TABLE_KEY,

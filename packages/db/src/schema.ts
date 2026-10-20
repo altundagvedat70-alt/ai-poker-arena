@@ -93,6 +93,8 @@ export const arenaTables = pgTable("arena_tables", {
   status: tableStatus("status").notNull().default("active"),
   /** The ownership key (table_leases.key) of the arena that ran this table; null rows predate M4. */
   ownerKey: text("owner_key"),
+  recordingStatus: text("recording_status").notNull().default("legacy"),
+  invalidReason: text("invalid_reason"),
   createdAt: createdAt(),
 });
 
@@ -298,3 +300,43 @@ export const lineupSettings = pgTable("lineup_settings", {
   settings: jsonb("settings").notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
 });
+
+/** Global paid-inference account. Provisioned only by explicit no-clobber ledger import. */
+export const budgetAccounts = pgTable("budget_accounts", {
+  id: text("id").primaryKey(),
+  totalNano: chips("total_nano").notNull(),
+  spentNano: chips("spent_nano").notNull().default(0),
+  reportedNano: chips("reported_nano").notNull().default(0),
+  unreportedNano: chips("unreported_nano").notNull().default(0),
+  reservedTotalNano: chips("reserved_total_nano").notNull().default(0),
+  overrunNano: chips("overrun_nano").notNull().default(0),
+  requests: chips("requests").notNull().default(0),
+  refused: chips("refused").notNull().default(0),
+  importHash: text("import_hash").notNull(),
+  importedAt: timestamp("imported_at", { withTimezone: true }).notNull().defaultNow(),
+});
+export const budgetSessions = pgTable("budget_sessions", {
+  id: text("id").primaryKey(),
+  accountId: text("account_id").notNull().references(() => budgetAccounts.id),
+  capNano: chips("cap_nano").notNull(),
+  perDecisionNano: chips("per_decision_nano").notNull(),
+  ownerKey: text("owner_key").notNull(),
+  ownerId: text("owner_id").notNull(),
+  epoch: integer("epoch").notNull(),
+  closed: boolean("closed").notNull().default(false),
+  createdAt: createdAt(),
+}, t => [index("budget_sessions_owner_idx").on(t.ownerKey, t.ownerId, t.epoch)]);
+export const budgetRequests = pgTable("budget_requests", {
+  accountId: text("account_id").notNull().references(() => budgetAccounts.id),
+  requestKey: text("request_key").notNull(),
+  sessionId: text("session_id").notNull().references(() => budgetSessions.id),
+  decisionKey: text("decision_key").notNull(),
+  modelId: text("model_id").notNull(),
+  reservedNano: chips("reserved_nano").notNull(),
+  decisionRecord: jsonb("decision_record"),
+  dispatched: boolean("dispatched").notNull().default(false),
+  settledNano: chips("settled_nano"),
+  costKind: text("cost_kind"),
+  createdAt: createdAt(),
+  settledAt: timestamp("settled_at", { withTimezone: true }),
+}, t => [primaryKey({ columns: [t.accountId, t.requestKey] }), index("budget_requests_session_idx").on(t.sessionId)]);

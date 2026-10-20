@@ -34,9 +34,17 @@ export interface BudgetConfig {
 }
 
 export interface Reservation {
-  readonly id: number;
+  readonly id: number | string;
   readonly amountUsd: number;
   readonly modelId: string;
+}
+
+/** Storage is supplied by the arena; the AI package never imports a database. */
+export interface DecisionBudget {
+  snapshot(): BudgetSnapshot;
+  authorizeDispatch?(reservation: Reservation): Promise<void>;
+  reserve(modelId: string, estimateUsd: number, decisionReservedUsd?: number, requestKey?: string): ReserveResult | Promise<ReserveResult>;
+  settle(reservation: Reservation, cost: { reportedUsd?: number | null; estimatedUsd?: number | null }): number | Promise<number>;
 }
 
 /** Money is kept in integer nano-dollars so that totals are exact. Rounded up: conservative. */
@@ -177,9 +185,9 @@ export class BudgetManager {
    * that timed out may still be billed.
    */
   settle(reservation: Reservation, cost: { reportedUsd?: number | null; estimatedUsd?: number | null }): number {
-    const open = this.open.get(reservation.id);
+    const open = this.open.get(reservation.id as number);
     if (!open) throw new Error(`Reservation ${reservation.id} is not open`);
-    this.open.delete(reservation.id);
+    this.open.delete(reservation.id as number);
     let spent: number;
     if (typeof cost.reportedUsd === "number" && Number.isFinite(cost.reportedUsd) && cost.reportedUsd >= 0) {
       spent = toNano(cost.reportedUsd);

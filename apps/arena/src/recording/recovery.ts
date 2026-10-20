@@ -1,7 +1,7 @@
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { schema, type ArenaDb } from "@arena/db";
 
-const { arenaTables, handParticipants, hands, seatSessions } = schema;
+const { aiDecisions, arenaTables, handParticipants, hands, seatSessions } = schema;
 
 export interface RecoveryScope {
   /** Only tables run under this ownership key (M4): never another server's tables. */
@@ -36,6 +36,10 @@ export async function recoverAfterRestart(db: ArenaDb, reason = "arena restarted
       ? or(eq(arenaTables.ownerKey, scope.ownerKey), scope.includeUnkeyed ? isNull(arenaTables.ownerKey) : sql`false`)
       : sql`true`;
     const ownedTables = tx.select({ id: arenaTables.id }).from(arenaTables).where(owned);
+    // An interrupted run was never verified complete. Preserve its records, invalidate its results.
+    const interrupted = tx.select({ id: arenaTables.id }).from(arenaTables).where(and(owned, eq(arenaTables.recordingStatus, "recording")));
+    await tx.update(aiDecisions).set({ rated: false }).where(inArray(aiDecisions.handId, tx.select({ id: hands.id }).from(hands).where(inArray(hands.tableId, interrupted))));
+    await tx.update(arenaTables).set({ recordingStatus: "invalid", invalidReason: reason }).where(and(owned, eq(arenaTables.recordingStatus, "recording")));
     const voided = await tx
       .update(hands)
       .set({ status: "voided", voidReason: reason, endedAt: sql`now()` })

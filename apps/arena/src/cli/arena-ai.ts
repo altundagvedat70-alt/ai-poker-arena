@@ -13,7 +13,7 @@
  *
  * Live commands read OPENROUTER_API_KEY from the environment or .env, and
  * stop with setup instructions if it is missing. The key is never printed.
- * Spending is tracked in .arena/budget-ledger.json across runs.
+ * Paid execution requires PostgreSQL accounting and ownership; the legacy file is read-only.
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -29,12 +29,14 @@ import {
   maxRequestCostUsd,
   type AgentDecision,
   type DecisionRecord,
+  type DecisionBudget,
 } from "@arena/ai";
 import { startMockOpenRouter } from "@arena/mock-openrouter";
 import { projectForAgent } from "@arena/projector";
 import type { AgentView } from "@arena/protocol";
 import { connect, runMigrations } from "@arena/db";
 import { AgentManager, type DecisionMaker } from "../agents/AgentManager";
+import { openPaidRuntime } from "../accounting/PaidRuntime";
 import { HandRecorder } from "../recording/HandRecorder";
 import { CheckedClient, InformationCheck, LIMITS, estimates, sampleView } from "../runs/shared";
 import { RunStatusReporter, formatRunStatus, statusFileWriter, type RunStatusSnapshot } from "../runs/RunStatus";
@@ -110,7 +112,7 @@ function printEstimates(): void {
   console.log("Application-side budgeting cannot guarantee an exact provider billing ceiling; set a credit limit on the key for that.");
 }
 
-function summarize(telemetry: AgentTelemetry, budget: BudgetManager): void {
+function summarize(telemetry: AgentTelemetry, budget: DecisionBudget): void {
   console.log("");
   console.log("model                              decisions  sources                         errors                     p50/p95 ms   tokens in/out/reason   reported $   estimated $");
   for (const s of telemetry.statsByModel()) {
@@ -131,8 +133,9 @@ async function runTable(opts: { live: boolean; hands: number; sessionCapUsd: num
   const telemetry = new AgentTelemetry();
   const mock = opts.live ? null : await startMockOpenRouter({ apiKey: "mock-key", costPerRequest: 0.0001 });
   const cap = opts.sessionCapUsd !== null ? { sessionCapUsd: opts.sessionCapUsd } : {};
+  const paid = opts.live ? await openPaidRuntime(opts.sessionCapUsd ?? LIMITS.budgetUsd, LIMITS.maxPerDecisionUsd, telemetry) : null;
   const budget = opts.live
-    ? new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: LIMITS.maxPerDecisionUsd, ledgerPath: LEDGER, ...cap })
+    ? paid!.budget
     : new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: LIMITS.maxPerDecisionUsd, ...cap });
   const scheduler = new RealScheduler();
   const tableId = `${opts.live ? "live" : "mock"}-${Date.now()}`;
@@ -149,17 +152,17 @@ async function runTable(opts: { live: boolean; hands: number; sessionCapUsd: num
     },
     info,
   );
-  const roster = buildRoster({ seats: registry.defaultSeats(), client, budget, telemetry, timeoutMs: LIMITS.decisionTimeoutMs, dataCollection: "deny" });
+  let recorder: HandRecorder | null = null;
+  const roster = buildRoster({ seats: registry.defaultSeats(), client, budget, telemetry, timeoutMs: LIMITS.decisionTimeoutMs, dataCollection: "deny", ...(paid ? { beforeDispatch: async () => { await recorder?.assertHealthy(); await paid.ready(); }, onInfrastructureFailure: paid.fail } : {}) });
   const modelAt = (seat: number) => roster.occupants[seat]?.modelId ?? `seat ${seat}`;
   // --record: persist hands, events and AI decisions to DATABASE_URL.
   let db: ReturnType<typeof connect> | null = null;
-  let recorder: HandRecorder | null = null;
-  if (flag("record")) {
+  if (flag("record") || opts.live) {
     if (!process.env.DATABASE_URL) throw new Error("--record needs DATABASE_URL (see .env.example)");
-    db = connect(process.env.DATABASE_URL);
-    await runMigrations(db.db);
-    recorder = new HandRecorder(db.db);
-    await recorder.registerTable(actor.config);
+    db = paid?.db ?? connect(process.env.DATABASE_URL);
+    if (!paid) await runMigrations(db.db);
+    recorder = new HandRecorder(db.db, () => paid?.fail(), paid ? tx => paid.lease.guard(tx) : undefined);
+    await recorder.registerTable(actor.config, paid?.lease.key, Boolean(paid));
     actor.subscribe(recorder);
     telemetry.onRecord((r) => recorder!.aiDecision(r));
   }
@@ -239,15 +242,22 @@ async function runTable(opts: { live: boolean; hands: number; sessionCapUsd: num
   actor.start();
   let pauseReason = "";
   actor.subscribe({ event: (env) => env.event.type === "TableStatusChanged" && env.event.status === "paused" && (pauseReason = env.event.reason) });
-  while (actor.tableStatus !== "paused") await new Promise((r) => setTimeout(r, 100));
+  paid?.onFailure(() => { manager.stop(); actor.stop(); });
+  while (actor.tableStatus !== "paused" && (!paid || paid.healthy)) await new Promise((r) => setTimeout(r, 100));
   manager.stop();
   actor.stop();
   await manager.idle();
   await mock?.close();
   if (recorder) {
     await recorder.flush();
-    console.log(`Recorded to the database (${recorder.errors.length} write errors).`);
-    await db!.close();
+    try {
+      if (paid) {
+        if (!paid.healthy) { await recorder.invalidate(); throw new Error("Paid run infrastructure failed; results invalid"); }
+        await paid.finalize();
+        await recorder.complete(ended);
+      }
+      console.log(`Recorded to the database (${recorder.errors.length} write errors).`);
+    } finally { if (paid) await paid.close(); else await db!.close(); }
   }
 
   const unbalanced = audits.filter((a) => !a.balanced);
@@ -317,9 +327,10 @@ async function smoke(): Promise<void> {
   const key = apiKeyOrExit();
   const telemetry = new AgentTelemetry();
   // The smoke test has its own hard cap; spending still counts against the ledger.
-  const budget = new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: LIMITS.maxPerDecisionUsd, ledgerPath: LEDGER, sessionCapUsd: sessionCapUsd(0.05) });
+  const paid = await openPaidRuntime(sessionCapUsd(0.05), LIMITS.maxPerDecisionUsd, telemetry);
+  const budget = paid.budget;
   const client = new OpenRouterClient({ apiKey: key, appTitle: "AI Poker Arena" });
-  const roster = buildRoster({ seats: registry.defaultSeats(), client, budget, telemetry, timeoutMs: LIMITS.decisionTimeoutMs, dataCollection: "deny" });
+  const roster = buildRoster({ seats: registry.defaultSeats(), client, budget, telemetry, timeoutMs: LIMITS.decisionTimeoutMs, dataCollection: "deny", beforeDispatch: paid.ready, onInfrastructureFailure: paid.fail });
   const sampled = new Set<string>();
   const local: DecisionMaker = {
     // Seats whose model has already answered once play check/call locally (no request).
@@ -344,7 +355,8 @@ async function smoke(): Promise<void> {
   roster.occupants.forEach((occupant, seat) => actor.setSeatPolicy(seat, { refill: occupant }));
   actor.start();
   const deadline = Date.now() + 10 * 60_000;
-  while (telemetry.records.length < registry.defaultSeats().length && Date.now() < deadline && actor.tableStatus !== "paused") {
+  paid.onFailure(() => { manager.stop(); actor.stop(); });
+  while (paid.healthy && telemetry.records.length < registry.defaultSeats().length && Date.now() < deadline && actor.tableStatus !== "paused") {
     await new Promise((r) => setTimeout(r, 100));
   }
   manager.stop();
@@ -352,6 +364,7 @@ async function smoke(): Promise<void> {
   await manager.idle();
   console.log("\nSmoke test results (one live decision per model):");
   for (const r of telemetry.records) printDecision(r);
+  await paid.close();
   summarize(telemetry, budget);
 }
 
@@ -462,18 +475,20 @@ async function reasoningProbe(): Promise<void> {
   }
   const key = apiKeyOrExit();
   const telemetry = new AgentTelemetry();
-  const budget = new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: LIMITS.maxPerDecisionUsd, ledgerPath: LEDGER, sessionCapUsd: cap });
+  const paid = await openPaidRuntime(cap, LIMITS.maxPerDecisionUsd, telemetry);
+  const budget = paid.budget;
   const client = new OpenRouterClient({ apiKey: key, appTitle: "AI Poker Arena" });
   for (const config of configs) {
-    const agent = new PokerAgent(`probe-${config.reasoning.maxTokens}`, config, { client, budget, telemetry, timeoutMs: LIMITS.decisionTimeoutMs, dataCollection: "deny" });
+    const agent = new PokerAgent(`probe-${config.reasoning.maxTokens}`, config, { client, budget, telemetry, timeoutMs: LIMITS.decisionTimeoutMs, dataCollection: "deny", beforeDispatch: paid.ready, onInfrastructureFailure: paid.fail });
     for (const [n, view] of views.entries()) {
-      const d = await agent.decide(view, { tableId: "probe", handId: `probe-${n}`, seat, stateVersion: 0, turnId: `probe-${config.reasoning.maxTokens}-${n}` });
+      const d = await agent.decide(view, { tableId: "probe", handId: `probe-${n}`, seat, stateVersion: 0, turnId: `probe-${budget.sessionId}-${config.reasoning.maxTokens}-${n}` });
       const r = d.record;
       console.log(
         `budget ${String(config.reasoning.maxTokens).padStart(5)}  ${view.street.padEnd(8)} ${d.source.padEnd(16)} ${JSON.stringify(d.intent).padEnd(34)} ${String(r.latencyMs).padStart(6)} ms  reasoning ${String(r.reasoningTokens ?? "?").padStart(5)}  completion ${String(r.completionTokens ?? "?").padStart(5)}  $${r.reportedCostUsd ?? "n/a"}  via ${r.provider ?? "?"}${r.errorClass ? `  ${r.errorClass}` : ""}`,
       );
     }
   }
+  await paid.close();
   const b = budget.snapshot();
   console.log(`Spent $${b.spentUsd.toFixed(6)} this ledger in total (reported $${b.reportedUsd.toFixed(6)}); requests ${b.requests}, refused ${b.refused}.`);
 }

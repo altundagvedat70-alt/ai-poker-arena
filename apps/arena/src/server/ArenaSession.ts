@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { AgentTelemetry, BudgetManager, type AgentDecision, type ModelConfig, type ResolvedLineup } from "@arena/ai";
+import { AgentTelemetry, BudgetManager, type AgentDecision, type DecisionBudget, type ModelConfig, type ResolvedLineup } from "@arena/ai";
 import { startMockOpenRouter, type MockOpenRouter } from "@arena/mock-openrouter";
 import { projectForAgent, projectForSpectator, visibleTo } from "@arena/projector";
 import type { DecisionInsight, DecisionSummary, EventEnvelope, HandResult, RosterEntry, RunInfo, RunMode, RunPhase, SpectatorView } from "@arena/protocol";
@@ -11,6 +11,7 @@ import type { TableLease } from "./ownership";
 import { buildRoster } from "../agents/roster";
 import { RunStatusReporter, statusFileWriter, type RunStatusSnapshot } from "../runs/RunStatus";
 import { CheckedClient, InformationCheck, LIMITS } from "../runs/shared";
+import { PostgresBudget } from "../accounting/PostgresBudget";
 import { TableActor } from "../table/TableActor";
 import { RealScheduler } from "../table/scheduler";
 import { DEFAULT_TABLE_CONFIG } from "../table/types";
@@ -51,6 +52,8 @@ export interface SessionOptions {
   ledgerPath: string;
   /** Live only. */
   apiKey?: string;
+  /** Dependency injection for local mock inference in reliability tests. */
+  inferenceBaseUrl?: string;
   /** Where the run status file is written (`<runId>.status.json`); omit to skip. */
   statusDir?: string;
   /** Spectator pacing: hold fast decisions this long, and pause between hands. */
@@ -94,7 +97,8 @@ export class ArenaSession {
   readonly actor: TableActor;
   readonly info: InformationCheck;
   private readonly telemetry = new AgentTelemetry();
-  private readonly budget: BudgetManager;
+  private readonly budget: DecisionBudget;
+  private infrastructureFailed = false;
   private readonly manager: AgentManager;
   private readonly status: RunStatusReporter;
   private phase: RunPhase = "running";
@@ -121,13 +125,11 @@ export class ArenaSession {
     private readonly o: SessionOptions,
     private readonly listener: SessionListener,
     private readonly mock: MockOpenRouter | null,
+    budget: DecisionBudget,
   ) {
     const lineup = o.lineup;
     this.roster = lineup.seats.map((m, seat) => rosterEntry(m, seat));
-    this.budget =
-      o.mode === "live"
-        ? new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: lineup.maxPerDecisionUsd, ledgerPath: o.ledgerPath, sessionCapUsd: o.sessionCapUsd })
-        : new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: lineup.maxPerDecisionUsd, sessionCapUsd: o.sessionCapUsd });
+    this.budget = budget;
     const scheduler = new RealScheduler();
     this.actor = new TableActor(
       {
@@ -143,10 +145,10 @@ export class ArenaSession {
     );
     this.info = new InformationCheck(this.actor);
     const client = new CheckedClient(
-      mock ? { apiKey: "practice-mock-key", baseUrl: mock.url, appTitle: "AI Poker Arena" } : { apiKey: o.apiKey!, appTitle: "AI Poker Arena" },
+      mock ? { apiKey: "practice-mock-key", baseUrl: mock.url, appTitle: "AI Poker Arena" } : { apiKey: o.apiKey!, appTitle: "AI Poker Arena", ...(o.inferenceBaseUrl ? { baseUrl: o.inferenceBaseUrl } : {}) },
       this.info,
     );
-    const agents = buildRoster({ seats: lineup.seats, client, budget: this.budget, telemetry: this.telemetry, timeoutMs: lineup.decisionTimeoutMs, dataCollection: "deny" });
+    const agents = buildRoster({ seats: lineup.seats, client, budget: this.budget, telemetry: this.telemetry, timeoutMs: lineup.decisionTimeoutMs, dataCollection: "deny", ...(o.mode === "live" ? { beforeDispatch: () => this.assertPaidReady(), onInfrastructureFailure: () => this.failInfrastructure() } : {}) });
     const modelAt = (seat: number) => agents.occupants[seat]?.modelId ?? `seat ${seat}`;
 
     this.status = new RunStatusReporter({
@@ -205,9 +207,21 @@ export class ArenaSession {
             behavior: () => (o.practiceLatencyMs ? { kind: "slow", delayMs: o.practiceLatencyMs, then: { kind: "legal" } } : { kind: "legal" }),
           })
         : null;
-    const session = new ArenaSession(o, listener, mock);
-    if (o.db) await session.attachRecorder(o.db);
-    return session;
+    if (o.mode === "live" && (!o.db || !o.lease)) throw new Error("Live sessions require healthy persistence and ownership");
+    const budget = o.mode === "live"
+      ? await PostgresBudget.open(o.db!, o.lease!, o.sessionCapUsd, o.lineup.maxPerDecisionUsd)
+      : new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: o.lineup.maxPerDecisionUsd, sessionCapUsd: o.sessionCapUsd });
+    let session: ArenaSession | null = null;
+    try {
+      session = new ArenaSession(o, listener, mock, budget);
+      if (o.db) await session.attachRecorder(o.db);
+      return session;
+    } catch (error) {
+      session?.manager.stop(); session?.actor.stop();
+      await mock?.close();
+      if (budget instanceof PostgresBudget) await budget.close().catch(() => undefined);
+      throw error;
+    }
   }
 
   /** Record this run through the M1 HandRecorder. Called before the table starts. */
@@ -218,14 +232,29 @@ export class ArenaSession {
       (error) => {
         this.persistence.writeErrors++;
         console.error(String((error as Error).message)); // RecorderWriteError: operation and Postgres code only
+        this.failInfrastructure();
       },
       lease ? (tx) => lease.guard(tx) : undefined,
     );
-    await recorder.registerTable(this.actor.config, lease?.key);
+    await recorder.registerTable(this.actor.config, lease?.key, true);
     this.actor.subscribe(recorder);
     this.telemetry.onRecord((r) => recorder.aiDecision(r));
     this.recorder = recorder;
     this.persistence.enabled = true;
+  }
+
+  private async assertPaidReady(): Promise<void> {
+    if (this.infrastructureFailed || this.halted || this.finishing || !this.recorder || !this.o.lease) throw new Error("Paid dispatch unavailable");
+    await this.recorder.assertHealthy();
+    await this.o.lease.assertOwner();
+    if (this.infrastructureFailed || this.halted || this.finishing) throw new Error("Paid dispatch unavailable");
+  }
+
+  private failInfrastructure(): void {
+    if (this.infrastructureFailed) return;
+    this.infrastructureFailed = true;
+    this.manager.stop(); this.actor.stop();
+    queueMicrotask(() => { void this.halt("infrastructure failure: recording or accounting incomplete"); });
   }
 
   get runInfo(): RunInfo {
@@ -242,6 +271,8 @@ export class ArenaSession {
     };
   }
 
+  get reliable(): boolean { return !this.infrastructureFailed; }
+
   get finished(): boolean {
     return this.phase === "finished";
   }
@@ -255,6 +286,7 @@ export class ArenaSession {
   }
 
   start(): void {
+    if (this.infrastructureFailed || this.halted) throw new Error("Session is not ready");
     this.listener.run(this.runInfo);
     this.actor.start();
   }
@@ -412,14 +444,23 @@ export class ArenaSession {
       this.actor.stop();
       await this.manager.idle();
       await this.mock?.close();
-      if (this.recorder && this.o.db && !this.halted) {
-        await this.recorder.flush();
-        const stored = await listHands(this.o.db, { limit: 100, runId: this.o.runId });
-        this.persistence.storedHands = stored.length;
-        this.persistence.conservedHands = stored.filter((h) => h.chipsConserved).length;
+      try {
+        if (this.budget instanceof PostgresBudget) await this.budget.close();
+        if (this.recorder && this.o.db) {
+          await this.recorder.flush();
+          if (this.halted || this.infrastructureFailed) await this.recorder.invalidate("infrastructure failure or interrupted run");
+          const stored = await listHands(this.o.db, { limit: 100, runId: this.o.runId });
+          this.persistence.storedHands = stored.length;
+          this.persistence.conservedHands = stored.filter(h => h.chipsConserved).length;
+          if (!this.halted && !this.infrastructureFailed) await this.recorder.complete(this.ended);
+        }
+      } catch {
+        this.infrastructureFailed = true;
+        if (!reason.includes("ownership lost")) this.finishReason = "infrastructure failure: recording or accounting incomplete";
+        await this.recorder?.invalidate().catch(() => undefined);
       }
-      const completed = reason === "hand limit reached";
-      this.status.finish(completed ? "completed" : "stopped", reason);
+      const completed = !this.infrastructureFailed && reason === "hand limit reached";
+      this.status.finish(completed ? "completed" : "stopped", this.finishReason!);
       this.setPhase("finished");
       this.resolveDone();
     })();

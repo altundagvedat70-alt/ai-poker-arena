@@ -11,12 +11,13 @@ import { defineConfig, devices } from "@playwright/test";
 const ARENA_PORT = 4110;
 
 // Persistence for browser tests: a throwaway `arena_e2e` database on the local test server (from .env).
-let adminUrl: string | undefined;
+let adminUrl: string | undefined = process.env.TEST_DATABASE_ADMIN_URL;
 try {
-  adminUrl = /^TEST_DATABASE_ADMIN_URL=(.+)$/m.exec(readFileSync(".env", "utf8"))?.[1]?.trim();
+  adminUrl ??= /^TEST_DATABASE_ADMIN_URL=(.+)$/m.exec(readFileSync(".env", "utf8"))?.[1]?.trim();
 } catch {
-  adminUrl = undefined;
+  // Keep an explicitly supplied disposable database URL.
 }
+if (adminUrl && !["127.0.0.1", "localhost", "[::1]"].includes(new URL(adminUrl).hostname)) throw new Error("Browser tests require a local disposable PostgreSQL server");
 const e2eDbUrl = adminUrl ? Object.assign(new URL(adminUrl), { pathname: "/arena_e2e" }).toString() : undefined;
 const WEB_PORT = 3010;
 
@@ -36,7 +37,7 @@ export default defineConfig({
   },
   projects: [{ name: "chrome", use: { ...devices["Desktop Chrome"], channel: "chrome", viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 } }],
   webServer: {
-    command: "tsx packages/db/src/e2e-db-cli.ts && pnpm arena:dev --prod",
+    command: "node --import tsx packages/db/src/e2e-db-cli.ts && node --import tsx scripts/dev.ts --prod",
     url: `http://127.0.0.1:${WEB_PORT}`,
     timeout: 240_000,
     reuseExistingServer: false,

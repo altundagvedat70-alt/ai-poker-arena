@@ -1,4 +1,8 @@
-import { AgentTelemetry, BudgetManager, PokerAgent, type ModelConfig } from "@arena/ai";
+import { randomUUID } from "node:crypto";
+import { AgentTelemetry, BudgetManager, PokerAgent, type ModelConfig, type DecisionBudget } from "@arena/ai";
+import type { ArenaDb } from "@arena/db";
+import { PostgresBudget } from "../accounting/PostgresBudget";
+import type { TableLease } from "./ownership";
 import { startMockOpenRouter } from "@arena/mock-openrouter";
 import { projectForAgent } from "@arena/projector";
 import { CheckedClient, InformationCheck, LIMITS } from "../runs/shared";
@@ -14,7 +18,7 @@ import { DEFAULT_TABLE_CONFIG } from "../table/types";
  *
  * Practice uses the local mock (free). Live sends one real request (plus at
  * most the agent's own retry and repair), billed to the key: it is reserved
- * against the persistent ledger and capped at the lineup's per-decision cap.
+ * against the authoritative PostgreSQL account and capped at the lineup's per-decision cap.
  */
 
 export const PROBE_CONFIRMATION_PHRASE = "RUN MODEL CHECK";
@@ -42,10 +46,14 @@ export async function probeModel(o: {
   mode: "practice" | "live";
   apiKey?: string;
   ledgerPath: string;
+  db?: ArenaDb;
+  lease?: TableLease;
   maxPerDecisionUsd: number;
   timeoutMs: number;
   seats: readonly ModelConfig[];
 }): Promise<ProbeResult> {
+  if (o.mode === "live" && (!o.db || !o.lease)) throw new Error("Live model checks require persistence and ownership");
+  let durable: PostgresBudget | null = null;
   const scheduler = new FakeScheduler();
   const actor = new TableActor({ ...DEFAULT_TABLE_CONFIG, tableId: "model-check", name: "model check" }, { scheduler });
   o.seats.forEach((m, seat) => actor.setSeatPolicy(seat, { refill: { kind: "ai", agentId: `check-${seat}`, modelId: m.id, label: m.label } }));
@@ -57,13 +65,14 @@ export async function probeModel(o: {
     const view = projectForAgent(actor.projectionSource(), seat);
     info.view(seat, view);
     const client = new CheckedClient(mock ? { apiKey: "practice-mock-key", baseUrl: mock.url, appTitle: "AI Poker Arena" } : { apiKey: o.apiKey!, appTitle: "AI Poker Arena" }, info);
-    const budget =
+    const budget: DecisionBudget =
       o.mode === "live"
-        ? new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: o.maxPerDecisionUsd, ledgerPath: o.ledgerPath, sessionCapUsd: o.maxPerDecisionUsd })
+        ? (durable = await PostgresBudget.open(o.db!, o.lease!, o.maxPerDecisionUsd, o.maxPerDecisionUsd))
         : new BudgetManager({ totalUsd: LIMITS.budgetUsd, maxPerDecisionUsd: o.maxPerDecisionUsd });
-    const agent = new PokerAgent("model-check", o.model, { client, budget, telemetry: new AgentTelemetry(), timeoutMs: o.timeoutMs, dataCollection: "deny" });
-    const d = await agent.decide(view, { tableId: "model-check", handId: "model-check", seat, stateVersion: 0, turnId: `check-${Date.now()}` });
+    const agent = new PokerAgent("model-check", o.model, { client, budget, telemetry: new AgentTelemetry(), timeoutMs: o.timeoutMs, dataCollection: "deny", ...(o.mode === "live" ? { beforeDispatch: () => o.lease!.assertOwner() } : {}) });
+    const d = await agent.decide(view, { tableId: "model-check", handId: "model-check", seat, stateVersion: 0, turnId: `check-${randomUUID()}` });
     const r = d.record;
+    if (durable) await durable.recordDecision(r);
     const cost = r.reportedCostUsd ?? r.estimatedCostUsd;
     return {
       modelId: o.model.id,
@@ -83,6 +92,7 @@ export async function probeModel(o: {
     };
   } finally {
     actor.stop();
+    await durable?.close();
     await mock?.close();
   }
 }

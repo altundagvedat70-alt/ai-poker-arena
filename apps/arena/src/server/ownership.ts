@@ -44,6 +44,8 @@ export class TableLease {
   private onLost: (() => void) | null = null;
   private onAcquired: (() => Promise<void> | void) | null = null;
   private stopped = false;
+  private expiresLocallyAt = 0;
+  private expiryTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     private readonly db: ArenaDb,
@@ -55,17 +57,40 @@ export class TableLease {
   }
 
   get state(): LeaseState {
+    this.expireLocally();
     return { key: this.key, ownerId: this.ownerId, role: this.role, epoch: this.epoch };
   }
 
   get isOwner(): boolean {
+    this.expireLocally();
     return this.role === "owner";
+  }
+
+  private expireLocally(): void {
+    if ((this.role === "owner" || this.role === "acquiring") && performance.now() >= this.expiresLocallyAt) this.markLost();
+  }
+
+  private confirmUntil(requestStarted: number): void {
+    // Start of request, not receipt of reply: network/lock delay cannot extend a lease.
+    this.expiresLocallyAt = requestStarted + this.ttlMs;
+    if (this.expiryTimer) clearTimeout(this.expiryTimer);
+    this.expiryTimer = setTimeout(() => this.expireLocally(), Math.max(0, this.expiresLocallyAt - performance.now()));
+    this.expiryTimer.unref();
+  }
+
+  /** A paid dispatch needs a fresh database check as well as the local deadline. */
+  async assertOwner(): Promise<void> {
+    if (!this.isOwner) throw new LeaseLostError(this.key);
+    try { await this.db.transaction((tx) => this.guard(tx)); }
+    catch { this.markLost(); throw new LeaseLostError(this.key); }
+    if (!this.isOwner) throw new LeaseLostError(this.key);
   }
 
   /**
    * Try once to take the lease. Returns true when this server is the owner.
    */
   async tryAcquire(): Promise<boolean> {
+    const started = performance.now();
     const rows = await this.db.execute<{ epoch: number }>(sql`
       INSERT INTO table_leases (key, owner_id, epoch, acquired_at, expires_at)
       VALUES (${this.key}, ${this.ownerId}, 1, now(), now() + ${`${this.ttlMs} milliseconds`}::interval)
@@ -78,10 +103,16 @@ export class TableLease {
       RETURNING epoch`);
     const row = rows.rows[0];
     if (!row) return false;
+    if (this.stopped) {
+      await this.db.execute(sql`UPDATE table_leases SET expires_at=clock_timestamp() WHERE key=${this.key} AND owner_id=${this.ownerId} AND epoch=${Number(row.epoch)}`);
+      return false;
+    }
     this.epoch = Number(row.epoch);
     // Not "owner" until onAcquired (recovery) has completed: see becomeOwner().
     this.role = "acquiring";
-    return true;
+    this.confirmUntil(started);
+    this.expireLocally();
+    return this.role === "acquiring";
   }
 
   /** Recovery done: from now on the server may run games. */
@@ -98,6 +129,7 @@ export class TableLease {
       this.role = "standby";
       return;
     }
+    this.expireLocally();
     if (this.role === "acquiring") this.role = "owner";
   }
 
@@ -126,24 +158,32 @@ export class TableLease {
         await this.becomeOwner();
       }
     } catch {
-      // A database hiccup: as owner we keep the lease until it expires; the guard fences writes meanwhile.
+      // Uncertain ownership must stop dispatch immediately, even before local expiry.
+      this.markLost();
     } finally {
       this.ticking = false;
     }
   }
 
   async heartbeat(): Promise<boolean> {
+    this.expireLocally();
     if (this.epoch === null) return false;
+    const epoch = this.epoch;
+    const started = performance.now();
     const rows = await this.db.execute(sql`
       UPDATE table_leases SET expires_at = now() + ${`${this.ttlMs} milliseconds`}::interval
       WHERE key = ${this.key} AND owner_id = ${this.ownerId} AND epoch = ${this.epoch} AND expires_at > now()
       RETURNING 1`);
-    return rows.rows.length === 1;
+    if (this.epoch !== epoch || rows.rows.length !== 1) return false;
+    this.confirmUntil(started);
+    this.expireLocally();
+    return this.epoch === epoch;
   }
 
   private markLost(): void {
     if (this.role !== "owner" && this.role !== "acquiring") return;
     this.role = "lost";
+    if (this.expiryTimer) clearTimeout(this.expiryTimer);
     this.epoch = null;
     this.onLost?.();
     // After losing, compete again as a standby.
@@ -152,13 +192,15 @@ export class TableLease {
 
   /** Inside a write transaction: abort unless this server still holds the lease (fencing). */
   async guard(tx: { execute: ArenaDb["execute"] }): Promise<void> {
+    this.expireLocally();
     if (this.epoch === null) throw new LeaseLostError(this.key);
     const epoch = this.epoch;
     const rows = await tx.execute(sql`
       SELECT 1 FROM table_leases
       WHERE key = ${this.key} AND owner_id = ${this.ownerId} AND epoch = ${epoch} AND expires_at > now()
       FOR SHARE`);
-    if (rows.rows.length !== 1) {
+    this.expireLocally();
+    if (rows.rows.length !== 1 || this.epoch !== epoch) {
       queueMicrotask(() => this.markLost());
       throw new LeaseLostError(this.key);
     }
@@ -168,6 +210,7 @@ export class TableLease {
   async release(): Promise<void> {
     this.stopped = true;
     if (this.timer) clearInterval(this.timer);
+    if (this.expiryTimer) clearTimeout(this.expiryTimer);
     if (this.epoch === null) return;
     await this.db
       .execute(sql`UPDATE table_leases SET expires_at = now() WHERE key = ${this.key} AND owner_id = ${this.ownerId} AND epoch = ${this.epoch}`)

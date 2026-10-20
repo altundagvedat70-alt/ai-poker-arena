@@ -20,8 +20,13 @@ export function connect(url: string): DbHandle {
   const pool = new pg.Pool({
     connectionString: url,
     max: 10,
-    options: "-c idle_in_transaction_session_timeout=5000 -c lock_timeout=5000",
+    connectionTimeoutMillis: 2_000,
+    query_timeout: 5_000,
+    options: "-c idle_in_transaction_session_timeout=5000 -c lock_timeout=5000 -c statement_timeout=5000",
   });
+  // Idle socket errors are delivered by the pool outside a query promise.
+  // Handle them without printing driver objects (which can include credentials).
+  pool.on("error", () => console.error("database: idle connection unavailable"));
   const db = drizzle(pool, { schema });
   return { db, pool, close: () => pool.end() };
 }

@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import { BudgetManager, type CatalogEntry, type ModelRegistry } from "@arena/ai";
 import type { ArenaDb } from "@arena/db";
+import { PostgresBudget } from "../accounting/PostgresBudget";
 import {
   ClientMessageSchema,
   LIVE_CONFIRMATION_PHRASE,
@@ -97,6 +98,9 @@ const RATE_ABUSE = 200;
 export class ArenaServer {
   readonly hub: SpectatorHub;
   private session: ArenaSession | null = null;
+  /** Held before any asynchronous start/probe work; competing commands are refused. */
+  private controlBusy = false;
+  private closing = false;
   private readonly quotes = new Map<string, { hands: number; maxUsd: number; expiresAt: number; lineupHash: string }>();
   private lineupService: LineupService | null = null;
   /** This run's AI decisions with rationale and reasoning, for the owner's insight channel. */
@@ -178,11 +182,12 @@ export class ArenaServer {
   }
 
   async close(): Promise<void> {
+    this.closing = true;
     if (this.heartbeat) clearInterval(this.heartbeat);
     if (this.session && !this.session.finished) {
       this.session.stopAfterHand();
-      // Do not wait for a hand that may take long: stop the table now.
       await Promise.race([this.session.done, new Promise((r) => setTimeout(r, 2_000))]);
+      if (!this.session.finished) await this.session.halt("server shutdown interrupted the run");
     }
     for (const ws of this.wss?.clients ?? []) ws.terminate();
     this.wss?.close();
@@ -454,7 +459,11 @@ export class ArenaServer {
   private async route(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? "/", "http://arena");
     const path = url.pathname;
-    if (req.method === "GET" && path === "/api/health")
+    if (req.method === "GET" && path === "/api/health/ready") {
+      const readiness = await this.paidReadiness();
+      return this.json(res, readiness.ready ? 200 : 503, readiness);
+    }
+    if (req.method === "GET" && (path === "/api/health" || path === "/api/health/live"))
       return this.json(res, 200, {
         ok: true,
         epoch: this.hub.epoch,
@@ -580,11 +589,14 @@ export class ArenaServer {
       const maxUsd = Number(url.searchParams.get("maxUsd"));
       if (!(Number.isInteger(hands) && hands >= 1 && hands <= LIMITS.maxHands)) return this.json(res, 400, { error: `hands must be 1 to ${LIMITS.maxHands}` });
       if (!(maxUsd > 0 && maxUsd <= LIMITS.budgetUsd)) return this.json(res, 400, { error: `maxUsd must be above 0 and at most ${LIMITS.budgetUsd}` });
-      return this.json(res, 200, this.quote(hands, maxUsd));
+      return this.json(res, 200, await this.quote(hands, maxUsd));
     }
     if (req.method !== "POST") return this.json(res, 405, { error: "method not allowed" });
     const action = path.slice("/api/control/".length);
-    if (action === "probe") return this.probe(res, await readJson(req));
+    if (action === "probe") {
+      const body = await readJson(req);
+      return this.exclusiveControl(res, () => this.probe(res, body));
+    }
     if (action === "start") {
       const body = await readJson(req);
       const parsed = StartRequestSchema.safeParse(body);
@@ -594,7 +606,7 @@ export class ArenaServer {
           error: live ? `A live run needs hands, maxUsd, a quoteId and the confirmation "${LIVE_CONFIRMATION_PHRASE}"` : "invalid start request",
         });
       }
-      return this.start(res, parsed.data);
+      return this.exclusiveControl(res, () => this.start(res, parsed.data));
     }
     const s = this.session;
     if (!s || s.finished) return this.json(res, 409, { error: "no active run" });
@@ -603,7 +615,7 @@ export class ArenaServer {
     return result.ok ? this.json(res, 200, { run: s.runInfo }) : this.json(res, 409, { error: result.reason });
   }
 
-  private quote(hands: number, maxUsd: number): Quote {
+  private async quote(hands: number, maxUsd: number): Promise<Quote> {
     const now = Date.now();
     for (const [id, q] of this.quotes) if (q.expiresAt < now) this.quotes.delete(id);
     const resolved = this.lineups.resolve();
@@ -612,7 +624,8 @@ export class ArenaServer {
     const quoteId = randomUUID();
     const expiresAt = now + QUOTE_TTL_MS;
     this.quotes.set(quoteId, { hands, maxUsd, expiresAt, lineupHash: lineup.hash });
-    const ledger = this.ledger().snapshot();
+    let ledger = this.ledger().snapshot();
+    if (this.o.db) { try { ledger = await PostgresBudget.accountSnapshot(this.o.db); } catch { /* Preview only; live starts fail closed. */ } }
     const estimate = runEstimate(lineup.seats, hands, lineup.maxPerDecisionUsd);
     const capGuide = capGuidance(lineup.seats, lineup.maxPerDecisionUsd, hands, ledger.remainingUsd);
     return {
@@ -630,6 +643,17 @@ export class ArenaServer {
       notice:
         "Live runs call the six OpenRouter models in this lineup and are billed to your key. The session cap stops new requests; application-side budgeting cannot guarantee an exact provider billing ceiling.",
     };
+  }
+
+  private async paidReadiness(): Promise<{ ready: boolean; reason: string | null }> {
+    if (this.closing) return { ready: false, reason: "arena is shutting down" };
+    if (!this.o.db || !this.o.lease) return { ready: false, reason: "paid sessions require persistence and ownership" };
+    if (this.session && !this.session.reliable) return { ready: false, reason: "a recording or accounting failure requires recovery" };
+    try {
+      await this.o.lease.assertOwner();
+      await PostgresBudget.accountSnapshot(this.o.db);
+      return { ready: true, reason: null };
+    } catch { return { ready: false, reason: "persistence, ownership or initialized accounting unavailable" }; }
   }
 
   /** Recovery report after (re)acquiring ownership. */
@@ -659,14 +683,16 @@ export class ArenaServer {
       this.quotes.delete(request.quoteId); // single use
       apiKey = this.o.apiKey();
       if (!apiKey) return this.json(res, 409, { error: "OPENROUTER_API_KEY is not configured on the arena server" });
-      const remaining = this.ledger().snapshot().remainingUsd;
-      if (request.maxUsd > remaining) return this.json(res, 409, { error: `the cap exceeds the ledger's remaining $${remaining.toFixed(4)}` });
-      const guide = capGuidance(lineup.seats, lineup.maxPerDecisionUsd, request.hands, remaining);
+      const guide = capGuidance(lineup.seats, lineup.maxPerDecisionUsd, request.hands, LIMITS.budgetUsd);
       if (request.maxUsd < guide.minimumUsd) {
         return this.json(res, 409, {
           error: `a $${request.maxUsd} cap would end this game during the first hand: each request first reserves its worst case (up to $${guide.largestRequestUsd.toFixed(4)} for ${guide.largestRequestModel}). Use at least $${guide.minimumUsd} (suggested $${guide.suggestedUsd} for ${request.hands} hands).`,
         });
       }
+      const readiness = await this.paidReadiness();
+      if (!readiness.ready) return this.json(res, 503, { error: readiness.reason });
+      const remaining = (await PostgresBudget.accountSnapshot(this.o.db!)).remainingUsd;
+      if (request.maxUsd > remaining) return this.json(res, 409, { error: `the cap exceeds the ledger's remaining $${remaining.toFixed(4)}` });
       maxUsd = request.maxUsd;
     } else {
       maxUsd = LIMITS.budgetUsd; // practice costs nothing; the cap only bounds the mock's accounting
@@ -710,11 +736,22 @@ export class ArenaServer {
         },
       },
     );
+    if (this.closing || (this.o.lease && !this.o.lease.isOwner)) {
+      await session.halt("ownership lost during initialization");
+      return this.json(res, 503, { error: "ownership lost during initialization" });
+    }
     this.session = session;
     this.started[request.mode]++;
     session.start();
     this.pushAllPlayers();
     this.json(res, 200, { run: session.runInfo });
+  }
+
+  private async exclusiveControl(res: ServerResponse, work: () => Promise<void>): Promise<void> {
+    if (this.closing) return this.json(res, 503, { error: "arena is shutting down" });
+    if (this.controlBusy) return this.json(res, 409, { error: "a start or model check is already in progress" });
+    this.controlBusy = true;
+    try { await work(); } finally { this.controlBusy = false; }
   }
 
   /** One decision from one model on a sample hand: does it return a legal action? Practice uses the mock. */
@@ -733,12 +770,16 @@ export class ArenaServer {
       if (!apiKey) return this.json(res, 409, { error: "OPENROUTER_API_KEY is not configured on the arena server" });
       const issue = resolved.issues.find((i) => i.seat === seat && i.level === "warning" && /practice only/.test(i.message));
       if (issue) return this.json(res, 409, { error: issue.message });
+      const readiness = await this.paidReadiness();
+      if (!readiness.ready) return this.json(res, 503, { error: readiness.reason });
     }
     const result = await probeModel({
       model: resolved.lineup.seats[seat]!,
       mode,
       ...(apiKey ? { apiKey } : {}),
       ledgerPath: this.o.ledgerPath,
+      db: this.o.db,
+      lease: this.o.lease,
       maxPerDecisionUsd: resolved.lineup.maxPerDecisionUsd,
       timeoutMs: resolved.lineup.decisionTimeoutMs,
       seats: resolved.lineup.seats,

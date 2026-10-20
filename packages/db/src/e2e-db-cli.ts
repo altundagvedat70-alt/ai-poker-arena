@@ -10,6 +10,7 @@ if (!admin) {
   console.log("e2e-db: no E2E_ADMIN_URL; browser tests run without persistence");
   process.exit(0);
 }
+if (!["127.0.0.1", "localhost", "[::1]"].includes(new URL(admin).hostname)) throw new Error("E2E databases must be local and disposable");
 const c = new pg.Client({ connectionString: admin });
 await c.connect();
 await c.query("DROP DATABASE IF EXISTS arena_e2e WITH (FORCE)");

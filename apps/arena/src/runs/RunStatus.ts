@@ -1,6 +1,6 @@
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import type { AgentTelemetry, BudgetManager, DecisionRecord } from "@arena/ai";
+import type { AgentTelemetry, DecisionBudget, DecisionRecord } from "@arena/ai";
 import type { ActionKind, ActionSource, HandEvent, Street } from "@arena/protocol";
 import { participantFlags } from "@arena/stats";
 import type { TableActor } from "../table/TableActor";
@@ -79,7 +79,7 @@ export interface RunStatusOptions {
   sessionCapUsd: number | null;
   actor: TableActor;
   telemetry: AgentTelemetry;
-  budget: BudgetManager;
+  budget: DecisionBudget;
   modelAt: (seat: number) => string;
   information?: () => { viewsChecked: number; promptsChecked: number; leaks: number };
   /** Receives every snapshot (for example statusFileWriter). */

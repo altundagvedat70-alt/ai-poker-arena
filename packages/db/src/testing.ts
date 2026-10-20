@@ -12,6 +12,8 @@ function adminUrlFromEnv(): string {
 export async function createTestDatabase(adminUrl = adminUrlFromEnv()): Promise<
   DbHandle & { url: string; drop(): Promise<void> }
 > {
+  const destination = new URL(adminUrl);
+  if (!["127.0.0.1", "localhost", "[::1]"].includes(destination.hostname)) throw new Error("Test databases must use a disposable local PostgreSQL server");
   const name = `arena_test_${randomBytes(6).toString("hex")}`;
   const admin = new pg.Client({ connectionString: adminUrl });
   await admin.connect();

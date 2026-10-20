@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ActionIntent, ActionSource, AgentView } from "@arena/protocol";
-import type { BudgetManager } from "./budget";
+import type { DecisionBudget } from "./budget";
 import { isTransient, type ChatMessage, type ChatRequest, type ChatResult, type OpenRouterClient } from "./client";
 import { ACTION_JSON_SCHEMA, PROMPT_VERSION, buildMessages, legalLine, promptHash } from "./prompt";
 import { estimatePromptTokens, maxRequestCostUsd, worstCasePrices, type ModelConfig } from "./registry";
@@ -25,7 +25,10 @@ export interface AgentDecision {
 
 export interface PokerAgentDeps {
   client: OpenRouterClient;
-  budget: BudgetManager;
+  budget: DecisionBudget;
+  /** Infrastructure gate, checked for every attempt immediately before dispatch. */
+  beforeDispatch?: () => Promise<void>;
+  onInfrastructureFailure?: () => void;
   telemetry: AgentTelemetry;
   /** Whole-decision deadline, retries included. */
   timeoutMs: number;
@@ -92,7 +95,7 @@ export class PokerAgent {
         if (controller.signal.aborted) return fallback("fallback_timeout", "timeout");
 
         const estimate = maxRequestCostUsd(this.model, estimatePromptTokens(messages));
-        const reserved = this.deps.budget.reserve(this.model.id, estimate, record.reservedUsd);
+        const reserved = await this.deps.budget.reserve(this.model.id, estimate, record.reservedUsd, `${ctx.turnId}:${this.agentId}:${attempt}`);
         if (!reserved.ok) {
           record.notes.push(`budget: ${reserved.reason} (estimate $${estimate.toFixed(5)}, remaining $${reserved.remainingUsd.toFixed(5)})`);
           // A retry that would push this decision over its cap is simply not sent.
@@ -102,8 +105,15 @@ export class PokerAgent {
         record.reservedUsd += estimate;
         record.attempts = attempt;
 
+        await this.deps.beforeDispatch?.();
+        if (controller.signal.aborted || outerSignal?.aborted) {
+          await this.deps.budget.settle(reserved.reservation, { reportedUsd: 0 });
+          return fallback("fallback_timeout", "timeout");
+        }
+        await this.deps.budget.authorizeDispatch?.(reserved.reservation);
+        if (controller.signal.aborted || outerSignal?.aborted) return fallback("fallback_timeout", "timeout");
         const result = await this.deps.client.chat(this.request(messages, ctx), controller.signal);
-        this.settle(result, reserved.reservation, record);
+        await this.settle(result, reserved.reservation, record);
 
         if (!result.ok) {
           record.errorClass = result.errorClass;
@@ -164,6 +174,11 @@ export class PokerAgent {
     } catch (error) {
       // decide() must never throw: anything unexpected becomes a legal fallback.
       record.notes.push(`unexpected: ${(error as Error).name}`);
+      if (this.deps.beforeDispatch) {
+        fatal = true;
+        record.rated = false;
+        this.deps.onInfrastructureFailure?.();
+      }
       return fallback("fallback_error", "malformed_response");
     }
   }
@@ -193,14 +208,14 @@ export class PokerAgent {
     };
   }
 
-  private settle(result: ChatResult, reservation: Parameters<BudgetManager["settle"]>[0], record: DecisionRecord): void {
+  private async settle(result: ChatResult, reservation: Parameters<DecisionBudget["settle"]>[0], record: DecisionRecord): Promise<void> {
     const usage = result.usage;
     const prices = worstCasePrices(this.model, usage?.prompt_tokens ?? 0);
     const estimated =
       usage && (usage.prompt_tokens !== undefined || usage.completion_tokens !== undefined)
         ? (usage.prompt_tokens ?? 0) * this.model.pricing.prompt + (usage.completion_tokens ?? 0) * prices.completion + prices.request
         : null;
-    this.deps.budget.settle(reservation, { reportedUsd: usage?.cost ?? null, estimatedUsd: estimated });
+    await this.deps.budget.settle(reservation, { reportedUsd: usage?.cost ?? null, estimatedUsd: estimated });
     if (usage) {
       record.promptTokens = (record.promptTokens ?? 0) + (usage.prompt_tokens ?? 0);
       record.completionTokens = (record.completionTokens ?? 0) + (usage.completion_tokens ?? 0);

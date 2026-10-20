@@ -11,7 +11,7 @@ import {
   type ReviewRunSummary,
 } from "@arena/protocol";
 
-const { aiDecisions, handEvents, handParticipants, hands, seatSessions } = schema;
+const { aiDecisions, arenaTables, handEvents, handParticipants, hands, seatSessions } = schema;
 
 /*
  * Owner review of finished games: every seat's hole cards, every action with the
@@ -32,7 +32,7 @@ export async function listReviewRuns(db: ArenaDb, opts: { limit: number; exclude
       endedAt: sql<Date>`max(coalesce(${hands.endedAt}, ${hands.startedAt}))`,
     })
     .from(hands)
-    .where(eq(hands.status, "complete"))
+    .where(and(eq(hands.status, "complete"), inArray(hands.tableId, db.select({ id: arenaTables.id }).from(arenaTables).where(inArray(arenaTables.recordingStatus, ["valid", "legacy"])))))
     .groupBy(hands.tableId)
     .orderBy(desc(sql`min(${hands.startedAt})`))
     .limit(Math.min(Math.max(1, opts.limit), 100) + 1);
@@ -73,6 +73,8 @@ export async function listReviewRuns(db: ArenaDb, opts: { limit: number; exclude
 }
 
 export async function reviewRun(db: ArenaDb, runId: string): Promise<ReviewRun | null> {
+  const [table] = await db.select({ status: arenaTables.recordingStatus }).from(arenaTables).where(eq(arenaTables.id, runId));
+  if (!table || !["valid", "legacy"].includes(table.status)) return null;
   const handRows = await db
     .select({ id: hands.id, handNo: hands.handNo, startedAt: hands.startedAt, endedAt: hands.endedAt, board: hands.board, totalPot: hands.totalPot, buttonSeat: hands.buttonSeat })
     .from(hands)

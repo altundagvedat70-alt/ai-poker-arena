@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { schema, type ArenaDb } from "@arena/db";
 import type { EventEnvelope, HandEvent } from "@arena/protocol";
 import { participantFlags } from "@arena/stats";
@@ -23,6 +23,10 @@ export class HandRecorder implements TableListener {
   /** Events waiting in the most recently queued batch, if it has not started writing. */
   private openBatch: EventEnvelope[] | null = null;
   readonly errors: unknown[] = [];
+  private trackedTable: string | null = null;
+  private expectedParticipants = 0;
+  private readonly expectedEvents = new Set<string>();
+  private readonly expectedDecisions = new Set<string>();
 
   constructor(
     private readonly db: ArenaDb,
@@ -35,11 +39,12 @@ export class HandRecorder implements TableListener {
   ) {}
 
   /** Register the table row (with its ownership key). Await before the table starts. */
-  async registerTable(config: ArenaTableConfig, ownerKey?: string): Promise<void> {
+  async registerTable(config: ArenaTableConfig, ownerKey?: string, tracked = false): Promise<void> {
+    if (tracked) this.trackedTable = config.tableId;
     await this.write(async (tx) => {
       await tx
         .insert(arenaTables)
-        .values({ id: config.tableId, name: config.name, config, ownerKey: ownerKey ?? null })
+        .values({ id: config.tableId, name: config.name, config, ownerKey: ownerKey ?? null, recordingStatus: tracked ? "recording" : "legacy" })
         .onConflictDoUpdate({ target: arenaTables.id, set: { name: config.name, config } });
     });
   }
@@ -54,6 +59,38 @@ export class HandRecorder implements TableListener {
 
   flush(): Promise<void> {
     return this.queue;
+  }
+
+  async assertHealthy(): Promise<void> {
+    await this.flush();
+    if (this.errors.length) throw new Error("Recording incomplete");
+  }
+
+  async invalidate(reason = "recording incomplete"): Promise<void> {
+    if (!this.trackedTable) return;
+    const tableId = this.trackedTable;
+    await this.write(async tx => {
+      await tx.update(arenaTables).set({ recordingStatus: "invalid", invalidReason: reason }).where(eq(arenaTables.id, tableId));
+      await tx.update(aiDecisions).set({ rated: false }).where(inArray(aiDecisions.handId, tx.select({ id: hands.id }).from(hands).where(eq(hands.tableId, tableId))));
+    });
+  }
+
+  /** Publish validity only after every expected hand, participant, event and decision is durable. */
+  async complete(expectedHands: number): Promise<void> {
+    await this.assertHealthy();
+    if (!this.trackedTable) return;
+    const id = this.trackedTable;
+    await this.write(async tx => {
+      const { rows } = await tx.execute<{ hands: number; incomplete: number; participants: number; events: number; decisions: number }>(sql`
+        SELECT (SELECT count(*)::int FROM hands WHERE table_id=${id}) AS hands,
+          (SELECT count(*)::int FROM hands WHERE table_id=${id} AND status<>'complete') AS incomplete,
+          (SELECT count(*)::int FROM hand_participants p JOIN hands h ON h.id=p.hand_id WHERE h.table_id=${id}) AS participants,
+          (SELECT count(*)::int FROM hand_events e JOIN hands h ON h.id=e.hand_id WHERE h.table_id=${id}) AS events,
+          (SELECT count(*)::int FROM ai_decisions d JOIN hands h ON h.id=d.hand_id WHERE h.table_id=${id}) AS decisions`);
+      const r = rows[0]!;
+      if (r.hands !== expectedHands || r.incomplete || r.participants !== this.expectedParticipants || r.events !== this.expectedEvents.size || r.decisions !== this.expectedDecisions.size) throw new Error("Recording completeness verification failed");
+      await tx.update(arenaTables).set({ recordingStatus: "valid", invalidReason: null }).where(eq(arenaTables.id, id));
+    });
   }
 
   /**
@@ -110,6 +147,7 @@ export class HandRecorder implements TableListener {
   }
 
   handStarted(r: HandStartRecord): void {
+    this.expectedParticipants += r.participants.length;
     this.enqueue(() => this.write(async (tx) => {
       {
         await tx.insert(hands).values({
@@ -141,6 +179,7 @@ export class HandRecorder implements TableListener {
 
   event(env: EventEnvelope): void {
     if (!env.handId) return; // membership changes are recorded through seat sessions
+    this.expectedEvents.add(`${env.handId}:${env.seq}`);
     if (!this.openBatch) {
       const batch: EventEnvelope[] = [];
       this.openBatch = batch;
@@ -172,6 +211,7 @@ export class HandRecorder implements TableListener {
    * during a hand), so the foreign key always holds.
    */
   aiDecision(r: DecisionRecord): void {
+    this.expectedDecisions.add(`${r.turnId}:${r.agentId}`);
     this.enqueue(() => this.write(async (tx) => {
       await tx.insert(aiDecisions).values({
         id: `${r.turnId}:${r.agentId}`,

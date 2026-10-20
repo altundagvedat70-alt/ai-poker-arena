@@ -1,11 +1,13 @@
-import { PokerAgent, type AgentTelemetry, type BudgetManager, type ModelConfig, type OpenRouterClient } from "@arena/ai";
+import { PokerAgent, type AgentTelemetry, type DecisionBudget, type ModelConfig, type OpenRouterClient } from "@arena/ai";
 import type { OccupantSpec } from "../table/types";
 
 export interface RosterOptions {
   /** Seat i plays seats[i] (with its lineup settings applied). */
   seats: readonly ModelConfig[];
   client: OpenRouterClient;
-  budget: BudgetManager;
+  budget: DecisionBudget;
+  beforeDispatch?: () => Promise<void>;
+  onInfrastructureFailure?: () => void;
   telemetry: AgentTelemetry;
   timeoutMs: number;
   dataCollection: "deny" | "allow";
@@ -40,6 +42,8 @@ export function buildRoster(o: RosterOptions): Roster {
         telemetry: o.telemetry,
         timeoutMs: o.timeoutMs,
         dataCollection: o.dataCollection,
+        beforeDispatch: o.beforeDispatch,
+        onInfrastructureFailure: o.onInfrastructureFailure,
       }),
     ]),
   );

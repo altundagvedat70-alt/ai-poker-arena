@@ -1,0 +1,13 @@
+import { connect } from "@arena/db";
+import { PostgresBudget } from "../../src/accounting/PostgresBudget";
+import { TableLease } from "../../src/server/ownership";
+const url = new URL(process.env.PHASE1_DB!);
+if (url.hostname !== "127.0.0.1" || !url.pathname.startsWith("/arena_test_")) throw new Error("Only disposable loopback test databases are allowed");
+const db = connect(url.toString());
+const lease = new TableLease(db.db, process.env.PHASE1_KEY!, 600);
+await lease.start({ onAcquired() {}, onLost() {} });
+const budget = await PostgresBudget.open(db.db, lease, 5, 1, process.env.PHASE1_ACCOUNT!);
+const r = await budget.reserve("mock", 0.4, 0, "killed:1");
+if (!r.ok) throw new Error("not reserved");
+await budget.authorizeDispatch(r.reservation);
+process.send?.({ ready: true });
