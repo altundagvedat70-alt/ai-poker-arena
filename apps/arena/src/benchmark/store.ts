@@ -2,7 +2,7 @@ import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { schema, type ArenaDb } from "@arena/db";
 import type { TableLease } from "../server/ownership";
-import { blockSeed, canonical, digest, verifyManifest, type ExperimentManifest, type TrialPlan } from "./plan";
+import { blockSeed, canonical, digest, verifyManifest, rotationsPerBlock, type ExperimentManifest, type TrialPlan } from "./plan";
 import type { TrialResult } from "./result";
 
 interface Sealed { iv: string; tag: string; ciphertext: string }
@@ -53,12 +53,12 @@ export class ExperimentStore {
     return { manifest: verifyManifest(r.manifest, master), master };
   }
 
-  async claim(id: string, lease: TableLease): Promise<TrialPlan | null> {
+  async claim(id: string, lease: TableLease, index?:number): Promise<TrialPlan | null> {
     if (lease.key !== `benchmark:${id}`) throw new Error("Wrong experiment ownership key");
     const manifest = await this.manifest(id);
     return this.db.transaction(async tx => {
       await lease.guard(tx);
-      const { rows } = await tx.execute<{ trial_index: number }>(sql`SELECT trial_index FROM benchmark_trials WHERE experiment_id=${id} AND status='pending' ORDER BY trial_index LIMIT 1 FOR UPDATE`);
+      const { rows } = await tx.execute<{ trial_index: number }>(sql`SELECT trial_index FROM benchmark_trials WHERE experiment_id=${id} AND status='pending' AND (${index??null}::integer IS NULL OR trial_index=${index??null}) ORDER BY trial_index LIMIT 1 FOR UPDATE`);
       const row = rows[0]; if (!row) return null;
       await tx.execute(sql`UPDATE benchmark_trials SET status='running',owner_id=${lease.ownerId},epoch=${lease.state.epoch} WHERE experiment_id=${id} AND trial_index=${row.trial_index}`);
       return manifest.schedule[row.trial_index]!;
@@ -78,6 +78,7 @@ export class ExperimentStore {
   /** Terminal records are immutable. An identical publication can safely be retried. */
   async finish(id: string, index: number, result: TrialResult, lease: TableLease): Promise<void> {
     const hash = digest(result);
+    const count=rotationsPerBlock(await this.manifest(id));
     await this.db.transaction(async tx => {
       await lease.guard(tx);
       await tx.execute(sql`SELECT id FROM benchmark_experiments WHERE id=${id} FOR UPDATE`);
@@ -99,7 +100,7 @@ export class ExperimentStore {
       await tx.execute(sql`UPDATE ai_decisions SET rated=true WHERE hand_id IN (
         SELECT h.id FROM hands h JOIN benchmark_trials b ON b.table_id=h.table_id
         WHERE b.experiment_id=${id} AND b.block_no=(SELECT block_no FROM benchmark_trials WHERE experiment_id=${id} AND trial_index=${index})
-          AND (SELECT count(*) FROM benchmark_trials x WHERE x.experiment_id=b.experiment_id AND x.block_no=b.block_no AND x.status='complete' AND x.result->>'rated'='true')=6)`);
+          AND (SELECT count(*) FROM benchmark_trials x WHERE x.experiment_id=b.experiment_id AND x.block_no=b.block_no AND x.status='complete' AND x.result->>'rated'='true')=${count})`);
     });
   }
 
@@ -129,7 +130,23 @@ export class ExperimentStore {
     const { manifest, master } = await this.unlock(id, key);
     const trials = manifest.schedule.filter(t => t.block === block);
     const results = (await this.results(id)).filter(t => t.block === block);
-    if (trials.length !== 6 || results.length !== 6 || results.some(t => !["complete", "invalid"].includes(t.status))) throw new Error("Comparison block is not complete; seed withheld");
+    const count=rotationsPerBlock(manifest);
+    if (trials.length !== count || results.length !== count || results.some(t => !["complete", "invalid"].includes(t.status))) throw new Error("Comparison block is not complete; seed withheld");
     return { seed: blockSeed(master, block, id), trials };
+  }
+
+  async retire(id:string,indices:number[],reason:string,lease:TableLease):Promise<void> {
+    const m=await this.manifest(id);if(!m.config.championship)throw new Error("Only championship plans can retire unused slots");
+    // Retire long schedules in bounded transactions so ownership heartbeats are not
+    // blocked behind a single match's thousands of unused slots.
+    for(let offset=0;offset<indices.length;offset+=100)await this.db.transaction(async tx=>{
+      await lease.guard(tx);if(lease.key!==`benchmark:${id}`)throw new Error("Wrong experiment ownership key");
+      for(const index of indices.slice(offset,offset+100)) {
+        const t=m.schedule[index];if(!t)throw new Error("Unknown planned slot");
+        const result:TrialResult={version:1,status:"invalid",handId:t.handId,rated:false,reasons:[`not-played:${reason}`],participants:[],decisions:[]};
+        await tx.execute(sql`UPDATE benchmark_trials SET status='invalid',result=${canonical(result)}::jsonb,result_hash=${digest(result)} WHERE experiment_id=${id} AND trial_index=${index} AND status='pending'`);
+      }
+      await lease.guard(tx);
+    });
   }
 }

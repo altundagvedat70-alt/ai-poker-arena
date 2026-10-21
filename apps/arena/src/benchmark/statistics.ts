@@ -1,6 +1,6 @@
 import { sql } from "drizzle-orm";
 import { type ArenaDb } from "@arena/db";
-import { digest, type ExperimentManifest } from "./plan";
+import { digest, rotationsPerBlock, type ExperimentManifest } from "./plan";
 import { ExperimentStore } from "./store";
 import type { BenchmarkDecision, ParticipantResult, TrialResult } from "./result";
 
@@ -31,11 +31,14 @@ export function analyzeResults(manifest: ExperimentManifest, rows: ResultRow[]) 
   const blocks = new Map<number,ResultRow[]>();
   for (const r of rows) { const group=blocks.get(r.block) ?? []; group.push(r); blocks.set(r.block,group); }
   const identities = new Map(manifest.config.agents.map(a => [a.id,{ hash:digest(a), modelId:a.model.id }]));
+  const rotations=rotationsPerBlock(manifest), players=manifest.config.rules.variant==="6-max-nlhe"?6:2;
+  const elimination=manifest.config.championship?.mode==="elimination";
+  const plannedBlocks=new Set(manifest.schedule.map(t=>t.block)).size;
   const validBlocks: number[] = [];
-  for (let b = 0; b < manifest.config.blocks; b++) {
+  for (let b = 0; b < plannedBlocks; b++) {
     const block = blocks.get(b) ?? [];
-    if (block.length === 6 && block.every(r => r.status === "complete" && r.result?.status === "complete" && r.result.rated && r.result.handId === manifest.schedule[r.index]!.handId && r.result.reasons.length === 0
-      && r.result.participants.length === 6 && new Set(r.result.participants.map(p => p.seat)).size === 6 && new Set(r.result.participants.map(p => p.agentId)).size === 6
+    if (block.length === rotations && block.every(r => r.status === "complete" && r.result?.status === "complete" && r.result.rated && r.result.handId === manifest.schedule[r.index]!.handId && r.result.reasons.length === 0
+      && r.result.participants.length === players && new Set(r.result.participants.map(p => p.seat)).size === players && new Set(r.result.participants.map(p => p.agentId)).size === players
       && r.result.participants.every(p => p.agentId === manifest.schedule[r.index]!.seats[p.seat] && Number.isSafeInteger(p.net) && p.configHash === identities.get(p.agentId)?.hash && p.modelId === identities.get(p.agentId)?.modelId)
       && r.result.participants.reduce((n,p) => n+p.net,0) === 0)) validBlocks.push(b);
   }
@@ -45,9 +48,9 @@ export function analyzeResults(manifest: ExperimentManifest, rows: ResultRow[]) 
   const agents: AgentAnalysis[] = manifest.config.agents.map(agent => {
     const ps: ParticipantResult[] = ratedRows.flatMap(r => r.result!.participants.filter(p => p.agentId === agent.id && p.configHash === digest(agent)));
     const ds: BenchmarkDecision[] = allComplete.flatMap(r => r.result!.decisions.filter(d => d.agentId === agent.id && d.configHash === digest(agent)));
-    const means = validBlocks.map(b => mean(blocks.get(b)!.flatMap(r => r.result!.participants.filter(p => p.agentId === agent.id).map(p => p.net / manifest.config.rules.bigBlind * 100))));
+    const means = validBlocks.filter(b=>blocks.get(b)!.some(r=>r.result!.participants.some(p=>p.agentId===agent.id))).map(b => mean(blocks.get(b)!.flatMap(r => r.result!.participants.filter(p => p.agentId === agent.id).map(p => p.net / manifest.config.rules.bigBlind * 100))));
     blockMeans.set(agent.id,means);
-    const enough = means.length >= manifest.config.eligibility.minBlocks && ps.length >= manifest.config.eligibility.minHandsPerAgent;
+    const enough = !elimination && means.length >= manifest.config.eligibility.minBlocks && ps.length >= manifest.config.eligibility.minHandsPerAgent;
     const categories: Record<string,number> = {};
     ds.forEach(d => { categories[d.category] = (categories[d.category] ?? 0)+1; });
     const latency = ds.map(d => d.latencyMs).sort((a,b) => a-b);
@@ -58,7 +61,7 @@ export function analyzeResults(manifest: ExperimentManifest, rows: ResultRow[]) 
     // Diagnostics intentionally include excluded completed trials. Their costs/decisions
     // must not disappear with performance exclusions. Cost/100 uses that same hand set.
     const diagnosticHands = allComplete.reduce((n,r) => n+r.result!.participants.filter(p => p.agentId === agent.id).length,0);
-    return { agentId: agent.id, configHash: digest(agent), modelId: agent.model.id, hands: ps.length, netChips: ps.reduce((n,p) => n+p.net,0), bbPer100: means.length ? mean(means) : null,
+    return { agentId: agent.id, configHash: digest(agent), modelId: agent.model.id, hands: ps.length, netChips: ps.reduce((n,p) => n+p.net,0), bbPer100: !elimination && means.length ? mean(means) : null,
       ci95BbPer100: enough ? clusterInterval(means) : null, vpip: ratio(sum(f => Number(f.vpip)),ps.length), pfr: ratio(sum(f => Number(f.pfr)),ps.length),
       aggressionFactor: ratio(bets,calls), aggressionFrequency: ratio(bets,bets+calls+folds), sawFlop: ratio(flops,ps.length), wentToShowdown: ratio(showdowns,flops), wonAtShowdown: ratio(sum(f => Number(f.wonAtShowdown)),showdowns),
       decisions: ds.length, latency: { meanMs: latency.length ? mean(latency) : null, p50Ms: latency.length ? latency[Math.ceil(latency.length*.5)-1]! : null, p95Ms: latency.length ? latency[Math.ceil(latency.length*.95)-1]! : null },
@@ -66,15 +69,15 @@ export function analyzeResults(manifest: ExperimentManifest, rows: ResultRow[]) 
       fallbackRate: ratio(ds.filter(d => d.source.startsWith("fallback")).length,ds.length), correctionRate: ratio(ds.filter(d => d.source === "corrected").length,ds.length), categories };
   });
   const pairedComparisons = agents.flatMap((a,i) => agents.slice(i+1).map(b => {
-    const xs = blockMeans.get(a.agentId)!, ys = blockMeans.get(b.agentId)!;
-    const differences = xs.map((x,j) => x-ys[j]!);
-    const enough = agents.every(a => a.ci95BbPer100 !== null);
-    return { a: a.agentId, b: b.agentId, differenceBbPer100: differences.length ? mean(differences) : null, ci95: enough ? clusterInterval(differences) : null };
+    const common=validBlocks.filter(k=>blocks.get(k)!.every(r=>r.result!.participants.some(p=>p.agentId===a.agentId)&&r.result!.participants.some(p=>p.agentId===b.agentId)));
+    const differences=common.map(k=>mean(blocks.get(k)!.map(r=>{const ps=r.result!.participants;return (ps.find(p=>p.agentId===a.agentId)!.net-ps.find(p=>p.agentId===b.agentId)!.net)/manifest.config.rules.bigBlind*100;})));
+    const enough = !elimination && common.length>=manifest.config.eligibility.minBlocks && common.length*rotations>=manifest.config.eligibility.minHandsPerAgent;
+    return { a: a.agentId, b: b.agentId, differenceBbPer100: !elimination && differences.length ? mean(differences) : null, ci95: enough ? clusterInterval(differences) : null };
   }));
   return { experimentId: manifest.id, inference: manifest.config.inference, simulated: true, policy: manifest.config.eligibility.policy, design: manifest.design,
-    plannedBlocks: manifest.config.blocks, ratedBlocks: validBlocks.length, excludedOrUnfinishedBlocks: manifest.config.blocks-validBlocks.length,
+    plannedBlocks, ratedBlocks: validBlocks.length, excludedOrUnfinishedBlocks: plannedBlocks-validBlocks.length,
     terminal: rows.length === manifest.schedule.length && rows.every(r => ["complete","invalid"].includes(r.status)),
-    uncertaintyUnit: "paired-six-rotation-block", intervalMethod: "conservative-student-t-95-on-block-means", intervalsAreSimultaneous: false,
+    uncertaintyUnit: elimination?"elimination-no-strength-intervals":rotations===6?"paired-six-rotation-block":"paired-two-rotation-block", intervalMethod: "conservative-student-t-95-on-block-means", intervalsAreSimultaneous: false,
     independenceAssumption: "Blocks must be independent. Shared seeds pair observations within a block; they do not make outcomes independent or equivalent. Temporal/provider correlation can invalidate intervals.",
     rankings: null, rankingWithheldReason: "Local mock evidence cannot establish live-agent rankings; sample thresholds alone are not a precision or power guarantee.",
     agents, pairedComparisons };

@@ -358,3 +358,10 @@ export const benchmarkTrials = pgTable("benchmark_trials", {
   budgetSessionId: text("budget_session_id").unique().references(() => budgetSessions.id),
   result: jsonb("result"), resultHash: text("result_hash"),
 }, t => [primaryKey({ columns: [t.experimentId, t.trialIndex] }), index("benchmark_trials_block_idx").on(t.experimentId, t.blockNo, t.status)]);
+
+export const championships = pgTable("championships", {
+  experimentId:text("experiment_id").primaryKey().references(()=>benchmarkExperiments.id), status:text("status").notNull().default("running"), result:jsonb("result"),resultHash:text("result_hash"),
+});
+export const championshipMatches = pgTable("championship_matches", {
+  experimentId:text("experiment_id").notNull().references(()=>championships.experimentId),matchNo:integer("match_no").notNull(),status:text("status").notNull().default("pending"),result:jsonb("result"),resultHash:text("result_hash"),
+}, t=>[primaryKey({columns:[t.experimentId,t.matchNo]}),index("championship_matches_status_idx").on(t.experimentId,t.status,t.matchNo)]);

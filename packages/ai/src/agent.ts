@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { ActionIntent, ActionSource, AgentView } from "@arena/protocol";
 import type { DecisionBudget } from "./budget";
 import { isTransient, type ChatMessage, type ChatRequest, type ChatResult, type OpenRouterClient } from "./client";
-import { ACTION_JSON_SCHEMA, PROMPT_VERSION, buildMessages, legalLine, promptHash } from "./prompt";
+import { ACTION_JSON_SCHEMA, buildMessages, legalLine, promptHash, promptSpec, type PokerMode } from "./prompt";
 import { estimatePromptTokens, maxRequestCostUsd, worstCasePrices, type ModelConfig } from "./registry";
 import type { AgentTelemetry, DecisionRecord } from "./telemetry";
 import { fallbackIntent, parseModelOutput, resolveAction, type ModelAction } from "./validator";
@@ -24,6 +24,7 @@ export interface AgentDecision {
 }
 
 export interface PokerAgentDeps {
+  gameMode?: PokerMode;
   client: OpenRouterClient;
   budget: DecisionBudget;
   /** Infrastructure gate, checked for every attempt immediately before dispatch. */
@@ -69,7 +70,7 @@ export class PokerAgent {
     const onOuterAbort = () => controller.abort();
     outerSignal?.addEventListener("abort", onOuterAbort);
 
-    const messages: ChatMessage[] = buildMessages(view);
+    const messages: ChatMessage[] = buildMessages(view, this.deps.gameMode);
     const record = this.blankRecord(view, ctx, messages);
     let fatal = false;
 
@@ -236,7 +237,7 @@ export class PokerAgent {
       street: view.street,
       stateVersion: ctx.stateVersion,
       turnId: ctx.turnId,
-      promptVersion: PROMPT_VERSION,
+      promptVersion: promptSpec(this.deps.gameMode).version,
       promptHash: promptHash(messages),
       rawContent: null,
       parsed: null as ModelAction | null,

@@ -21,6 +21,8 @@ export interface ArenaTableConfig {
   sitOutMsBeforeRelease: number;
   holeCamAllowed: boolean;
   aiAutoRebuy: boolean;
+  /** Explicit heads-up elimination; busted seats cannot refill or accept takeovers. */
+  elimination?: boolean;
 }
 
 export const DEFAULT_TABLE_CONFIG: Omit<ArenaTableConfig, "tableId" | "name"> = {

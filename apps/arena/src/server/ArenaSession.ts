@@ -42,6 +42,8 @@ export interface SessionListener {
 }
 
 export interface SessionOptions {
+  /** Programmatic heads-up cash mode. Public six-seat controls keep their existing default. */
+  playerCount?: 2 | 6;
   runId: string;
   mode: RunMode;
   hands: number;
@@ -129,12 +131,14 @@ export class ArenaSession {
     budget: DecisionBudget,
   ) {
     const lineup = o.lineup;
-    this.roster = lineup.seats.map((m, seat) => rosterEntry(m, seat));
+    const seats=lineup.seats.slice(0,o.playerCount??6);
+    this.roster = seats.map((m, seat) => rosterEntry(m, seat));
     this.budget = budget;
     const scheduler = new RealScheduler();
     this.actor = new TableActor(
       {
         ...DEFAULT_TABLE_CONFIG,
+        maxSeats: o.playerCount??6,
         tableId: o.runId,
         name: "Deep Field I",
         agentTimeoutMs: lineup.decisionTimeoutMs,
@@ -149,8 +153,8 @@ export class ArenaSession {
       mock ? { apiKey: "practice-mock-key", baseUrl: mock.url, appTitle: "AI Poker Arena" } : { apiKey: o.apiKey!, appTitle: "AI Poker Arena", ...(o.inferenceBaseUrl ? { baseUrl: o.inferenceBaseUrl } : {}) },
       this.info,
     );
-    const agents = buildRoster({ seats: lineup.seats, client, budget: this.budget, telemetry: this.telemetry, timeoutMs: lineup.decisionTimeoutMs, dataCollection: "deny", ...(o.mode === "live" ? { beforeDispatch: () => this.assertPaidReady(), onInfrastructureFailure: () => this.failInfrastructure() } : {}) });
-    for (const [id, agent] of agents.agents) this.agentConfigurations.set(id, { modelId: agent.model.id, hash: pokerAgentConfigHash(agent.model, lineup.decisionTimeoutMs) });
+    const agents = buildRoster({ seats, gameMode:o.playerCount===2 ? "heads-up-cash":undefined, client, budget: this.budget, telemetry: this.telemetry, timeoutMs: lineup.decisionTimeoutMs, dataCollection: "deny", ...(o.mode === "live" ? { beforeDispatch: () => this.assertPaidReady(), onInfrastructureFailure: () => this.failInfrastructure() } : {}) });
+    for (const [id, agent] of agents.agents) this.agentConfigurations.set(id, { modelId: agent.model.id, hash: pokerAgentConfigHash(agent.model, lineup.decisionTimeoutMs,o.playerCount===2?"heads-up-cash":undefined) });
     const modelAt = (seat: number) => agents.occupants[seat]?.modelId ?? `seat ${seat}`;
 
     this.status = new RunStatusReporter({
@@ -199,6 +203,7 @@ export class ArenaSession {
   }
 
   static async create(o: SessionOptions, listener: SessionListener): Promise<ArenaSession> {
+    if (o.playerCount!==undefined && o.playerCount!==2 && o.playerCount!==6) throw new Error("Sessions require two or six players");
     if (!(o.hands >= 1 && o.hands <= LIMITS.maxHands)) throw new Error(`hands must be between 1 and ${LIMITS.maxHands}`);
     if (o.mode === "live" && !o.apiKey) throw new Error("A live session needs the OpenRouter key");
     const mock =

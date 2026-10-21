@@ -3,6 +3,7 @@ import type { AgentView, LegalActions } from "@arena/protocol";
 import type { ChatMessage } from "./client";
 
 export const PROMPT_VERSION = "neutral-v1";
+export type PokerMode = "heads-up-cash" | "heads-up-elimination";
 
 /**
  * Identical for every model: the rules of the response, nothing about how to
@@ -18,6 +19,14 @@ export const SYSTEM_PROMPT = [
   "Choose only from the legal actions.",
   'Your "public_rationale" will be shown to spectators after the hand. Keep it to one or two sentences.',
 ].join(" ");
+
+/** Explicit new contexts; the approved six-player prompt remains byte-for-byte unchanged. */
+export function promptSpec(mode?: PokerMode): { version: string; system: string } {
+  if (!mode) return { version: PROMPT_VERSION, system: SYSTEM_PROMPT };
+  return { version: `${mode}-v1`, system: SYSTEM_PROMPT.replace("six-handed", "heads-up")
+    .replace("as one seat in a cash game", mode === "heads-up-elimination" ? "as one entrant in an elimination match with no rebuys" : "as one seat in a cash game")
+    .replace("Your goal is to maximize your chips over many hands.", mode === "heads-up-elimination" ? "Your goal is to win all the chips. An entrant with zero chips is permanently eliminated." : "Your goal is to maximize your chips over many hands.") };
+}
 
 /** JSON Schema for `response_format` (strict mode: every property required, nothing extra). */
 export const ACTION_JSON_SCHEMA = {
@@ -61,9 +70,9 @@ export function legalLine(legal: LegalActions): string {
  * The user message: compact, deterministic text built only from the agent's
  * own view. Opponents are seats and positions; no names, models or kinds.
  */
-export function buildUserMessage(view: AgentView): string {
+export function buildUserMessage(view: AgentView, mode?: PokerMode): string {
   const lines: string[] = [];
-  lines.push(`HAND #${view.handNo}  Blinds ${fmt(view.smallBlind)}/${fmt(view.bigBlind)}  Table: 6-max NLHE  Street: ${view.street.toUpperCase()}`);
+  lines.push(`HAND #${view.handNo}  Blinds ${fmt(view.smallBlind)}/${fmt(view.bigBlind)}  Table: ${mode ? "Heads-up" : "6-max"} NLHE  Street: ${view.street.toUpperCase()}`);
   lines.push(
     `You: Seat ${view.you.seat} (${view.you.position})  Stack ${fmt(view.you.stack)}  Street bet ${fmt(view.you.streetBet)}  Hole: ${view.you.holeCards.join(" ")}`,
   );
@@ -93,10 +102,10 @@ export function buildUserMessage(view: AgentView): string {
   return lines.join("\n");
 }
 
-export function buildMessages(view: AgentView): ChatMessage[] {
+export function buildMessages(view: AgentView, mode?: PokerMode): ChatMessage[] {
   return [
-    { role: "system", content: SYSTEM_PROMPT },
-    { role: "user", content: buildUserMessage(view) },
+    { role: "system", content: promptSpec(mode).system },
+    { role: "user", content: buildUserMessage(view, mode) },
   ];
 }
 

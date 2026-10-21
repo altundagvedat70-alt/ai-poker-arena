@@ -8,6 +8,7 @@ import {
   seedCommitment,
   type EmittedEvent,
   type HandSeed,
+  type BlindPlan,
 } from "@arena/engine-adapter";
 import type {
   ActionIntent,
@@ -73,6 +74,9 @@ export interface TableActorDeps {
   /** Hand seeds; defaults to 32 bytes from the OS CSPRNG. */
   seeds?: () => HandSeed;
   ids?: () => string;
+  /** Verified boundary snapshot for a new heads-up hand; cash defaults remain unchanged. */
+  initialStacks?: readonly number[];
+  initialBlinds?: BlindPlan;
 }
 
 /**
@@ -87,6 +91,11 @@ export class TableActor {
   private readonly scheduler: Scheduler;
   private readonly seeds: () => HandSeed;
   private readonly ids: () => string;
+  private firstDeal = true;
+  private readonly initialStacks?: readonly number[];
+  private readonly initialBlinds?: BlindPlan;
+  private readonly initialSeated = new Set<number>();
+  private readonly eliminatedSeats = new Set<number>();
   private readonly listeners: TableListener[] = [];
   private readonly seats: SeatRuntime[];
 
@@ -115,10 +124,16 @@ export class TableActor {
   private faulted = false;
 
   constructor(config: ArenaTableConfig, deps: TableActorDeps) {
+    if(config.elimination && (config.maxSeats!==2 || config.aiAutoRebuy))throw new Error("Elimination requires exactly two seats and no automatic rebuys");
     this.config = config;
     this.scheduler = deps.scheduler;
     this.seeds = deps.seeds ?? generateSeed;
     this.ids = deps.ids ?? randomUUID;
+    if (deps.initialStacks && (deps.initialStacks.length!==config.maxSeats || deps.initialStacks.some(n=>!Number.isSafeInteger(n)||n<=0) || !Number.isSafeInteger(deps.initialStacks.reduce((a,b)=>a+b,0)))) throw new Error("Invalid initial stack snapshot");
+    if ((deps.initialStacks || deps.initialBlinds) && config.maxSeats!==2) throw new Error("Boundary snapshots are heads-up only");
+    if (deps.initialBlinds && (![0,1].includes(deps.initialBlinds.buttonSeat) || deps.initialBlinds.smallBlindSeat!==deps.initialBlinds.buttonSeat || deps.initialBlinds.bigBlindSeat!==1-deps.initialBlinds.buttonSeat)) throw new Error("Invalid heads-up blind positions");
+    this.initialStacks=deps.initialStacks ? [...deps.initialStacks] : undefined;
+    this.initialBlinds=deps.initialBlinds ? {...deps.initialBlinds} : undefined;
     this.engine = new EngineTable({ smallBlind: config.smallBlind, bigBlind: config.bigBlind, maxSeats: config.maxSeats });
     this.seats = Array.from({ length: config.maxSeats }, (_, seat) => ({
       seat,
@@ -198,6 +213,7 @@ export class TableActor {
    * seat is handed over once its AI finishes the current hand.
    */
   requestSeat(seat: SeatNo, occupant: OccupantSpec): { ok: true } | { ok: false; reason: string } {
+    if(this.config.elimination)return {ok:false,reason:"Elimination tables do not accept seat changes"};
     const rt = this.seats[seat];
     if (!rt) return { ok: false, reason: "No such seat" };
     if (occupant.kind === "human" && this.seatOfUser(occupant.userId) !== null) {
@@ -657,6 +673,7 @@ export class TableActor {
           this.seatOccupant(rt, next);
           continue;
         } else if (stack === 0) {
+          if(this.config.elimination)this.eliminatedSeats.add(rt.seat);
           // Busted: AIs buy back in; a human's session ends (rebuys come with wallets in M4).
           if (rt.phase === "seated" && rt.occupant?.kind === "ai" && this.config.aiAutoRebuy) {
             this.engine.rebuy(rt.session!.sessionId, this.config.buyIn, now);
@@ -688,12 +705,14 @@ export class TableActor {
       }
 
       if (rt.phase === "reserved") this.seatOccupant(rt, rt.occupant!);
-      if (rt.phase === "empty" && rt.refill) this.seatOccupant(rt, rt.refill);
+      if (rt.phase === "empty" && rt.refill && !this.eliminatedSeats.has(rt.seat)) this.seatOccupant(rt, rt.refill);
     }
   }
 
   private seatOccupant(rt: SeatRuntime, occupant: OccupantSpec): void {
     const now = this.scheduler.now();
+    const buyIn=this.initialStacks && !this.initialSeated.has(rt.seat) ? this.initialStacks[rt.seat]! : this.config.buyIn;
+    this.initialSeated.add(rt.seat);
     const session: SeatSessionRecord = {
       sessionId: this.ids(),
       tableId: this.config.tableId,
@@ -701,12 +720,12 @@ export class TableActor {
       occupant,
       startedAt: now,
       endedAt: null,
-      buyInTotal: this.config.buyIn,
+      buyInTotal: buyIn,
       cashOut: null,
       endReason: null,
     };
-    this.engine.sit(rt.seat, session.sessionId, this.config.buyIn, now);
-    this.ledgerIn += this.config.buyIn;
+    this.engine.sit(rt.seat, session.sessionId, buyIn, now);
+    this.ledgerIn += buyIn;
     const since = occupant.kind === "human" ? this.disconnectedSince.get(occupant.userId) : undefined;
     Object.assign(rt, freshSeat(rt), {
       phase: "seated",
@@ -730,7 +749,7 @@ export class TableActor {
     }
     Object.assign(rt, freshSeat(rt));
     this.emitSeat(rt, cashOut);
-    if (rt.refill && reason !== "swapped") this.seatOccupant(rt, rt.refill);
+    if (rt.refill && reason !== "swapped" && !this.eliminatedSeats.has(rt.seat)) this.seatOccupant(rt, rt.refill);
   }
 
   private sitOut(rt: SeatRuntime): void {
@@ -774,7 +793,8 @@ export class TableActor {
     );
     for (const rt of this.seats) if (rt.phase === "sitting_out") rt.sitOutHands++;
 
-    const events = this.engine.startHand(handId, seed, now);
+    const events = this.engine.startHand(handId, seed, now, this.firstDeal && this.initialBlinds ? {blinds:this.initialBlinds} : {});
+    this.firstDeal=false;
     const started = events.find((e) => e.event.type === "HandStarted")!.event as Extract<HandEvent, { type: "HandStarted" }>;
     // Only seats actually dealt in belong to this hand.
     for (const seat of [...this.handSessions.keys()]) {
