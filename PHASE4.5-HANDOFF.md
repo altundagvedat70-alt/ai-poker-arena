@@ -150,7 +150,7 @@ node --import tsx apps/arena/src/cli/championship.ts audit <experiment-id>
 
 ## Limitations
 
-- **Cost.** v2 prompts are longer: about 280–310 more estimated tokens per prompt (roughly 730–740 vs
+- **Cost.** v2 prompts are longer: about 260–310 more estimated tokens per prompt (roughly 700–740 vs
   430–450) in the fixtures. Reservations are sized from each actual prompt, so a cap is reached sooner;
   average reservations across a run depend on which models act and are not a like-for-like measure.
 - **Chip rank** uses hand-start stacks (mid-hand chips in the pot make a live rank ambiguous).

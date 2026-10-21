@@ -105,7 +105,7 @@ The only Phase 4 test change: its correction fixture now corrects the first requ
 instead of every request from seat 0, which a reshuffled deck could leave without a raise range. Its
 assertions are unchanged, and it was checked on 8 decks.
 
-Prompt size: v2 prompts are about 280–310 estimated tokens longer than v1 (433→741 and 448→730 in two
+Prompt size: v2 prompts are about 260–310 estimated tokens longer than v1 (433→741, 448→730 and 443→703 in three
 runs). Reservations are computed from each actual prompt. Average reservations across a run moved in
 both directions between runs because they depend on which models act, so they are not reported as a
 cost ratio.
