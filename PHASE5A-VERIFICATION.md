@@ -68,7 +68,8 @@ used. The temporary container is removed at completion.
 
 ## Benchmark outcomes (CLI, `arena_benchmark_phase5a`, mock LLMs choosing random legal actions)
 
-These runs measure the integration, not playing strength. Opponents labelled with real model IDs are
+The configurations were generated from the CLI examples and run at `50e9211` (each manifest pins that
+source fingerprint; later commits deal different cards). These runs measure the integration, not playing strength. Opponents labelled with real model IDs are
 mock stand-ins, so nothing below describes those models or Hunter's strength against real players.
 
 | Run | Result |
