@@ -1,5 +1,5 @@
 import type { ArenaDb } from "@arena/db";
-import { AgentTelemetry, PokerAgent, OpenRouterClient } from "@arena/ai";
+import { AgentTelemetry, PokerAgent, OpenRouterClient, type PokerMode } from "@arena/ai";
 import { startMockOpenRouter, type MockOptions } from "@arena/mock-openrouter";
 import { seedCommitment } from "@arena/engine-adapter";
 import { AgentManager } from "../agents/AgentManager";
@@ -8,7 +8,7 @@ import { HandRecorder } from "../recording/HandRecorder";
 import { recoverAfterRestart } from "../recording/recovery";
 import { TableLease } from "../server/ownership";
 import { TableActor } from "../table/TableActor";
-import { RealScheduler } from "../table/scheduler";
+import { RealScheduler, type Scheduler } from "../table/scheduler";
 import { DEFAULT_TABLE_CONFIG } from "../table/types";
 import type { BlindPlan } from "@arena/engine-adapter";
 import type { AgentView, TournamentHandContext } from "@arena/protocol";
@@ -60,6 +60,24 @@ export async function runExperiment(db: ArenaDb, id: string, options: BenchmarkR
 export interface HandBoundary { stacks:number[];button:number;smallBlind:number;bigBlind:number;positions?:BlindPlan;
   /** Authoritative hand-start tournament context, for context-aware prompts only. */
   context?:TournamentHandContext }
+/** The single-hand table for a planned trial. Live play and the decision audit build it here, identically. */
+export function trialTable(manifest: ExperimentManifest, trial: TrialPlan, seed: string, scheduler: Scheduler, boundary?: HandBoundary) {
+  const c = manifest.config; let seq = 0;
+  const seated = boundary ? boundary.stacks.flatMap((n, seat) => n > 0 ? [seat] : []) : trial.seats.map((_, seat) => seat);
+  const actor = new TableActor({ ...DEFAULT_TABLE_CONFIG, maxSeats:trial.seats.length, tableId: trial.tableId, name: "Private benchmark", smallBlind: boundary?.smallBlind??c.rules.smallBlind, bigBlind: boundary?.bigBlind??c.rules.bigBlind,
+    buyIn: c.rules.stack, agentTimeoutMs: c.rules.timeoutMs, agentGraceMs: c.rules.graceMs, interHandMs: 60000, holeCamAllowed: false, aiAutoRebuy: false,elimination:c.championship?.mode==="elimination"||undefined },
+  { scheduler, seeds: () => seed, ids: () => seq++ < seated.length ? `${trial.tableId}/session/${seq-1}` : trial.handId,
+    initialStacks:boundary?.stacks,initialBlinds:boundary?boundary.positions??{buttonSeat:boundary.button,smallBlindSeat:boundary.button,bigBlindSeat:1-boundary.button}:undefined });
+  const configs = trial.seats.map(id => c.agents.find(a => a.id === id)!);
+  configs.forEach((a, seat) => actor.setSeatPolicy(seat, { refill: seated.includes(seat) ? { kind: "ai", agentId: a.id, modelId: a.model.id, label: "Private benchmark agent" } : null, claimable: false }));
+  return { actor, seated, configs };
+}
+/** The prompt mode a planned experiment's agents use. */
+export function gameModeOf(manifest: ExperimentManifest): PokerMode | undefined {
+  const c = manifest.config;
+  return c.rules.variant==="heads-up-nlhe"?c.championship?.mode==="elimination"?"heads-up-elimination":"heads-up-cash":c.championship?.format==="sit-and-go"?tournamentContextEnabled(manifest)?"six-max-tournament-context":"six-max-tournament":undefined;
+}
+
 export async function runTrial(db: ArenaDb, manifest: ExperimentManifest, trial: TrialPlan, seed: string, lease: TableLease, options: BenchmarkRunOptions, stopped: () => boolean, boundary?:HandBoundary): Promise<TrialResult> {
   const c = manifest.config;
   if (seedCommitment(seed, trial.handId) !== trial.commitment) throw new Error("Seed does not match immutable plan");
@@ -78,14 +96,9 @@ export async function runTrial(db: ArenaDb, manifest: ExperimentManifest, trial:
   try {
     await new ExperimentStore(db).bindBudget(manifest.id, trial.index, budget.sessionId, lease);
     mock = await startMockOpenRouter({ apiKey: "benchmark-local-mock", costPerRequest: 0.0001, seed: trial.index + 1, ...options.mock });
-    const scheduler = new RealScheduler(); let seq = 0;
-    const seated = boundary ? boundary.stacks.flatMap((n, seat) => n > 0 ? [seat] : []) : trial.seats.map((_, seat) => seat);
-    actor = new TableActor({ ...DEFAULT_TABLE_CONFIG, maxSeats:trial.seats.length, tableId: trial.tableId, name: "Private benchmark", smallBlind: boundary?.smallBlind??c.rules.smallBlind, bigBlind: boundary?.bigBlind??c.rules.bigBlind,
-      buyIn: c.rules.stack, agentTimeoutMs: c.rules.timeoutMs, agentGraceMs: c.rules.graceMs, interHandMs: 60000, holeCamAllowed: false, aiAutoRebuy: false,elimination:c.championship?.mode==="elimination"||undefined },
-    { scheduler, seeds: () => seed, ids: () => seq++ < seated.length ? `${trial.tableId}/session/${seq-1}` : trial.handId,
-      initialStacks:boundary?.stacks,initialBlinds:boundary?boundary.positions??{buttonSeat:boundary.button,smallBlindSeat:boundary.button,bigBlindSeat:1-boundary.button}:undefined });
+    const scheduler = new RealScheduler(), table = trialTable(manifest, trial, seed, scheduler, boundary), { seated, configs } = table;
+    actor = table.actor;
     const localActor = actor;
-    const configs = trial.seats.map(id => c.agents.find(a => a.id === id)!);
     recorder = new HandRecorder(db, fail, tx => lease.guard(tx), r => {
       const a = configs[r.seat];
       return r.occupant.kind === "ai" && r.occupant.agentId === a?.id && r.occupant.modelId === a.model.id ? digest(a) : null;
@@ -113,8 +126,7 @@ export async function runTrial(db: ArenaDb, manifest: ExperimentManifest, trial:
       if (failed || stopped()) throw new Error("Experiment infrastructure unavailable");
       if (info.leaks.length) { fail(); throw new Error("Information isolation failed"); }
     };
-    const agents = new Map(configs.map(a => [a.id, new PokerAgent(a.id, a.model, { gameMode:c.rules.variant==="heads-up-nlhe"?c.championship?.mode==="elimination"?"heads-up-elimination":"heads-up-cash":c.championship?.format==="sit-and-go"?tournamentContextEnabled(manifest)?"six-max-tournament-context":"six-max-tournament":undefined,client, budget, telemetry, timeoutMs: c.rules.timeoutMs, dataCollection: "deny", beforeDispatch: ready, onInfrastructureFailure: fail })]));
-    configs.forEach((a, seat) => actor!.setSeatPolicy(seat, { refill: seated.includes(seat) ? { kind: "ai", agentId: a.id, modelId: a.model.id, label: "Private benchmark agent" } : null, claimable: false }));
+    const agents = new Map(configs.map(a => [a.id, new PokerAgent(a.id, a.model, { gameMode:gameModeOf(manifest),client, budget, telemetry, timeoutMs: c.rules.timeoutMs, dataCollection: "deny", beforeDispatch: ready, onInfrastructureFailure: fail })]));
     manager = new AgentManager({ actor, scheduler, agentFor: occupant => {
       const a = agents.get(occupant.agentId); if (!a || a.model.id !== occupant.modelId) throw new Error("Unplanned participant"); return a;
     }, minThinkDisplayMs: 0,
