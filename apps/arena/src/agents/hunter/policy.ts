@@ -96,7 +96,8 @@ function wager(l: LegalActions, target: number): ActionIntent {
   const amount = Math.min(range.max, Math.max(range.min, Math.round(target)));
   return amount >= range.max ? { kind: "all_in" } : { kind: l.raise ? "raise" : "bet", amount };
 }
-const shove = (l: LegalActions): ActionIntent => l.raise || l.bet || l.call?.allIn ? { kind: "all_in" } : callOr(l);
+/** All-in when this seat can still bet or raise; otherwise a call (which may itself be all-in). */
+const shove = (l: LegalActions): ActionIntent => l.raise || l.bet ? { kind: "all_in" } : callOr(l);
 
 const OPEN: Record<string, number> = { UTG: 10, MP: 9, HJ: 9, CO: 8, BTN: 7, SB: 7, BB: 8 };
 const PUSH: Record<string, number> = { UTG: 9, MP: 8, HJ: 8, CO: 7, BTN: 6, SB: 6, BB: 7 };
@@ -125,7 +126,8 @@ export function decide(view: AgentView, p: Readonly<HunterParameters>): HunterDe
         const threshold = (headsUp ? (position === "BTN" ? 4 : 6) : PUSH[position] ?? 8) - (depthBb <= 6 ? 2 : 0) + styleShift;
         [intent, reason] = chen >= threshold ? [shove(l), "push"] : l.canCheck ? [passive(l), "check-option"] : [passive(l), "fold-below-push-range"];
       } else {
-        const threshold = (pot.odds <= 0.33 ? 8 : 10) - (depthBb <= 5 ? 1 : 0) + styleShift;
+        // Calling a short all-in usually prices near 0.4; good odds (≤ 0.33) widen the calling range.
+        const threshold = (pot.odds <= 0.33 ? 7 : 9) - (depthBb <= 5 ? 1 : 0) + styleShift;
         [intent, reason] = chen >= threshold ? [me.stack <= pot.toCall || stacks.atRisk >= me.stack * 0.5 ? shove(l) : callOr(l), "call-or-shove"] : [passive(l), "fold-to-shove"];
       }
     } else if (preflopRaises.length === 0) {
@@ -138,7 +140,8 @@ export function decide(view: AgentView, p: Readonly<HunterParameters>): HunterDe
       const last = preflopRaises.at(-1)!.streetBet;
       if (preflopRaises.length === 1) {
         if (chen >= 12 + styleShift) [intent, reason] = 3 * last >= me.stack * 0.33 ? [shove(l), "three-bet-all-in"] : [wager(l, 3 * last), "three-bet"];
-        else if (chen >= 9 + styleShift && pot.odds <= 0.3 && depthBb >= 15) [intent, reason] = [callOr(l), "call-raise"];
+        // A standard raise prices a call near 0.4, so the cap admits ordinary opens and rejects big ones.
+        else if (chen >= 9 + styleShift && pot.odds <= 0.42 && depthBb >= 15) [intent, reason] = [callOr(l), "call-raise"];
         else [intent, reason] = [passive(l), "fold-to-raise"];
       } else if (chen >= 14 + styleShift) [intent, reason] = [shove(l), "four-bet-all-in"];
       else if (chen >= 12 + styleShift && pot.odds <= 0.25) [intent, reason] = [callOr(l), "call-re-raise"];

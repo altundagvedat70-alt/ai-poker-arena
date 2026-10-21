@@ -40,7 +40,7 @@ export async function auditDecisionSnapshots(db: ArenaDb, experimentId: string):
     if (next !== row.index || !boundary) { audit.mismatches.push(`trial ${row.index}: not reachable from the verified prefix`); continue; }
     const [hand] = await db.select().from(schema.hands).where(eq(schema.hands.id, trial.handId));
     const decisions = await db.select({ turnId: schema.aiDecisions.turnId, promptHash: schema.aiDecisions.promptHash, promptVersion: schema.aiDecisions.promptVersion, seat: schema.aiDecisions.seatNo,
-      parsed: schema.aiDecisions.parsed, finalAction: schema.aiDecisions.finalAction, agentConfigHash: schema.aiDecisions.agentConfigHash })
+      parsed: schema.aiDecisions.parsed, finalAction: schema.aiDecisions.finalAction, agentConfigHash: schema.aiDecisions.agentConfigHash, source: schema.aiDecisions.source })
       .from(schema.aiDecisions).where(eq(schema.aiDecisions.handId, trial.handId));
     const actions = (await db.select().from(schema.handEvents).where(eq(schema.handEvents.handId, trial.handId)).orderBy(asc(schema.handEvents.seq)))
       .map(e => e.payload as HandEvent).flatMap(e => e.type === "ActionTaken" && e.source !== "auto" ? [e] : []);
@@ -72,11 +72,11 @@ export async function auditDecisionSnapshots(db: ArenaDb, experimentId: string):
       // A local policy decision: same snapshot, and the same decision when the policy is run again.
       const recorded = d.parsed as { intent?: unknown } | null;
       if (!versionOk || snapshotDigest(view) !== d.promptHash) { audit.mismatches.push(`trial ${row.index} turn ${d.turnId}: snapshot differs from the decision audit`); continue; }
+      // Timeouts and fallbacks applied no policy intent: the snapshot match is all there is to verify.
+      if (d.source !== "model") { audit.verified++; continue; }
       const again = hunterDecide(view, agent.policy.parameters).intent;
-      // Only an applied policy decision can be re-executed; timeouts and fallbacks recorded no policy intent.
-      if (recorded?.intent === undefined || canonical(recorded.intent) !== canonical(d.finalAction)) { audit.verified++; continue; }
-      if (canonical(again) === canonical(recorded.intent)) { audit.verified++; audit.reexecuted++; }
-      else audit.mismatches.push(`trial ${row.index} turn ${d.turnId}: policy re-execution differs from the recorded decision`);
+      if (recorded?.intent !== undefined && canonical(recorded.intent) === canonical(d.finalAction) && canonical(again) === canonical(recorded.intent)) { audit.verified++; audit.reexecuted++; }
+      else audit.mismatches.push(`trial ${row.index} turn ${d.turnId}: policy re-execution differs from the recorded or applied decision`);
     }
   }
   return audit;
