@@ -93,6 +93,67 @@ export type SeatView = z.infer<typeof SeatViewSchema>;
 export const PositionSchema = z.enum(["BTN", "SB", "BB", "UTG", "MP", "HJ", "CO"]);
 export type Position = z.infer<typeof PositionSchema>;
 
+/*
+ * Tournament context, schema "tournament-context-v1" (sit-and-go prompt six-max-tournament-v2).
+ * Opponents stay anonymous: seats only, never agent or model identities.
+ *
+ * `hand` is the authoritative hand-start state. It is derived from the immutable results of earlier
+ * hands, is identical for every agent dealt into the hand, and its digest is recorded with the hand.
+ * `decision` is this seat's per-decision addition, computed when the turn's view is snapshotted.
+ * Current stacks, street bets, pots and actions stay in the base view (the only source of betting
+ * state); `decision` adds only hand-start stacks and what they imply.
+ */
+const TournamentLevelSchema = z.object({
+  /** 1-based index into the manifest's blind schedule. */
+  number: z.number().int().positive(),
+  smallBlind: z.number().int().positive(),
+  bigBlind: z.number().int().positive(),
+  /** This format has no antes. */
+  ante: z.literal(0),
+}).strict();
+
+export const TournamentHandContextSchema = z.object({
+  schema: z.literal("tournament-context-v1"),
+  format: z.literal("sit-and-go"),
+  /** 1-based tournament hand number: completed verified hands + 1. */
+  handNumber: z.number().int().positive(),
+  totalEntrants: z.number().int().positive(),
+  /** Entrants with chips at hand start; all of them are dealt in. */
+  remaining: z.number().int().min(2),
+  eliminated: z.number().int().nonnegative(),
+  phase: z.enum(["six-handed", "five-handed", "four-handed", "three-handed", "heads-up"]),
+  headsUp: z.boolean(),
+  level: TournamentLevelSchema,
+  /** The next scheduled level, or null at the final level. */
+  nextLevel: TournamentLevelSchema.omit({ ante: true }).extend({
+    /** The first tournament hand played at this level. */
+    startsAtHand: z.number().int().positive(),
+    /** Hands after this one before the increase: startsAtHand - handNumber. */
+    handsUntil: z.number().int().positive(),
+  }).strict().nullable(),
+  /** Remaining entrants by hand-start stack, highest first; equal stacks share a rank. */
+  standings: z.array(z.object({ seat: SeatNoSchema, stack: z.number().int().positive(), chipRank: z.number().int().positive() }).strict()),
+  /** Earlier eliminations in order: the seat, the hand it busted in and its finishing place. */
+  eliminations: z.array(z.object({ hand: z.number().int().positive(), seat: SeatNoSchema, place: z.number().int().positive(), shared: z.boolean() }).strict()),
+}).strict();
+export type TournamentHandContext = z.infer<typeof TournamentHandContextSchema>;
+
+export const TournamentDecisionContextSchema = z.object({
+  you: z.object({
+    handStartStack: z.number().int().positive(),
+    /** handStartStack - you.stack: everything this seat has put in this hand (blinds included). */
+    committed: z.number().int().nonnegative(),
+    /** you.stack / bigBlind, rounded to two decimals. */
+    stackBb: z.number().nonnegative(),
+    handStartBb: z.number().positive(),
+    chipRank: z.number().int().positive(),
+  }).strict(),
+  /** One entry per opponent in the base view's `seats`, same order. */
+  opponents: z.array(z.object({ seat: SeatNoSchema, handStartStack: z.number().int().positive(), committed: z.number().int().nonnegative(), chipRank: z.number().int().positive() }).strict()),
+  remainingOpponents: z.number().int().positive(),
+}).strict();
+export type TournamentDecisionContext = z.infer<typeof TournamentDecisionContextSchema>;
+
 /**
  * What an AI agent sees. Same information as a human in that seat, minus
  * anything identifying opponents (names, model IDs, human/AI kind).
@@ -144,6 +205,8 @@ export const AgentViewSchema = z
         .strict(),
     ),
     legal: LegalActionsSchema,
+    /** Tournament play with a context-aware prompt only. `handNo` then equals `tournament.hand.handNumber`. */
+    tournament: z.object({ hand: TournamentHandContextSchema, decision: TournamentDecisionContextSchema }).strict().optional(),
   })
   .strict();
 export type AgentView = z.infer<typeof AgentViewSchema>;

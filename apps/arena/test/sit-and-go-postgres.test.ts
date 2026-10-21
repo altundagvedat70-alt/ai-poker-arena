@@ -166,11 +166,12 @@ describe.skipIf(!available)("six-max sit-and-go tournaments (disposable PostgreS
     expect((await store.results(manifest.id)).every(x=>x.status==="complete")).toBe(true);await reconciled(h.db,manifest.id);
   });
   it("keeps corrected and timed-out decisions as an uncertified, diagnostic-only outcome",async()=>{
-    // The model in seat 0 always answers with an amount below the legal minimum (clamped: "corrected");
-    // the model in seat 1 always answers after its deadline (fallback_timeout). Everyone else plays normally.
+    // The first request of every hand (the mock restarts per single-hand table; the first preflop actor nearly
+    // always has a raise range) answers below the legal minimum (clamped: "corrected"); the model in seat 1
+    // always answers after its deadline (fallback_timeout). Everyone else plays normally.
     const c=sitAndGoConfig();c.rules.timeoutMs=100;const {h,manifest}=await setup(c);
     const seat=(q:RecordedRequest)=>Number(/You: Seat (\d)/.exec(q.body.messages.at(-1)?.content??"")?.[1]);
-    await runChampionship(h.db,manifest.id,{seedKey:SEED_KEY,mock:{behavior:q=>seat(q)===0?{kind:"out_of_range"}:seat(q)===1?{kind:"slow",delayMs:400,then:{kind:"legal"}}:selective.behavior(q)}});
+    await runChampionship(h.db,manifest.id,{seedKey:SEED_KEY,mock:{behavior:q=>q.n===1&&seat(q)!==1?{kind:"out_of_range"}:seat(q)===1?{kind:"slow",delayMs:400,then:{kind:"legal"}}:selective.behavior(q)}});
     const {r,o}=await outcome(h.db,manifest.id);
     expect(r.persistedStatus).toBe("complete");
     expect(o).toMatchObject({status:"complete",certification:"uncertified",official:false,winner:null,standings:null,rankings:null});

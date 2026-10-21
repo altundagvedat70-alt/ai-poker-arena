@@ -32,8 +32,9 @@ export const ExperimentConfigSchema = z.object({
     if(levels[0]!.afterHands!==0 || levels.some((l,i)=>l.bigBlind<l.smallBlind || (i>0 && (l.afterHands<=levels[i-1]!.afterHands || l.smallBlind<levels[i-1]!.smallBlind || l.bigBlind<levels[i-1]!.bigBlind))) || levels[0]!.smallBlind!==c.rules.smallBlind || levels[0]!.bigBlind!==c.rules.bigBlind) ctx.addIssue({code:"custom",message:"Blind levels must begin at hand zero and progress monotonically"});
     if(championship.mode==="cash" && levels.length!==1) ctx.addIssue({code:"custom",message:"Cash benchmarks use fixed blinds"});
   }
-  const prompt=promptSpec(hu ? championship?.mode==="elimination" ? "heads-up-elimination" : "heads-up-cash" : sitAndGo ? "six-max-tournament" : undefined);
-  if(c.agents.some(a=>a.promptVersion!==prompt.version || a.promptDigest!==digest([prompt.system,ACTION_JSON_SCHEMA])))ctx.addIssue({code:"custom",message:"Prompt version/digest does not match game mode"});
+  // A sit-and-go may use the original tournament prompt or the context-aware v2, but never a mix.
+  const prompts=(sitAndGo ? ["six-max-tournament","six-max-tournament-context"] as const : [hu ? championship?.mode==="elimination" ? "heads-up-elimination" : "heads-up-cash" : undefined] as const).map(m=>promptSpec(m));
+  if(!prompts.some(prompt=>c.agents.every(a=>a.promptVersion===prompt.version && a.promptDigest===digest([prompt.system,ACTION_JSON_SCHEMA]))))ctx.addIssue({code:"custom",message:"Prompt version/digest does not match game mode, or entrants use different prompts"});
   if (c.rules.bigBlind < c.rules.smallBlind || c.rules.stack < c.rules.bigBlind * 2 || c.rules.stack * 6 > Number.MAX_SAFE_INTEGER) ctx.addIssue({ code: "custom", message: "Invalid blinds or stacks" });
   if (c.budget.perDecisionNano > c.budget.capNano) ctx.addIssue({ code: "custom", message: "Decision cap exceeds experiment authorization" });
 });

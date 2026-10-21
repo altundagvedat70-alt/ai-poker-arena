@@ -1,6 +1,12 @@
 import { ACTION_JSON_SCHEMA, promptSpec } from "@arena/ai";
 import type { RecordedRequest } from "@arena/mock-openrouter";
-import { digest, ExperimentConfigSchema, type ExperimentConfig } from "../src/benchmark/plan";
+import { digest, ExperimentConfigSchema, type ExperimentConfig, type ExperimentManifest } from "../src/benchmark/plan";
+import type { TrialResult } from "../src/benchmark/result";
+import type { ResultRow } from "../src/benchmark/statistics";
+import { CONTEXT_SCHEMA, tournamentContextEnabled } from "../src/championship/context";
+import { nextPositions, type HandPositions } from "../src/championship/positions";
+import { blindLevel } from "../src/championship/state";
+import { tournamentProgress } from "../src/championship/tournament";
 import { benchmarkConfig } from "./benchmark-helpers";
 
 /**
@@ -49,4 +55,37 @@ function shoveOrCall(text: string) {
   const legal = /LEGAL: ([^\n]*)/.exec(text)?.[1]?.split(" | ") ?? [], has = (p: string) => legal.some(o => o.startsWith(p));
   const action = has("all_in") ? "all_in" : has("call") ? "call" : "check";
   return { kind: "content" as const, content: JSON.stringify({ action, amount: null, public_rationale: "Shove." }) };
+}
+
+/**
+ * Synthetic immutable results: `ends` gives every seat's stack after each hand. Positions and levels follow
+ * the rules independently of tournamentProgress. A context-aware manifest records the context digest the
+ * director would have handed that hand (the prefix's boundary); `edit` may then tamper with any field.
+ */
+export function syntheticRows(m: ExperimentManifest, ends: number[][], edit: (r: TrialResult, hand: number) => void = () => {}): ResultRow[] {
+  const match = m.matches![0]!, seats = m.schedule[0]!.seats, agent = (id: string) => m.config.agents.find(a => a.id === id)!;
+  let stacks = seats.map(() => m.config.rules.stack), previous: HandPositions | null = null;
+  const out: ResultRow[] = [];
+  for (const [hand, t] of m.schedule.entries()) {
+    if (hand >= ends.length) { out.push({ index: t.index, block: t.block, status: "pending", result: null }); continue; }
+    const alive = stacks.flatMap((n, seat) => n > 0 ? [seat] : []), level = blindLevel(m, hand);
+    const p = nextPositions(6, alive, previous, match.initialButton!), end = ends[hand]!;
+    const handed = tournamentContextEnabled(m) ? tournamentProgress(m, match, [...out, ...m.schedule.slice(hand).map(x => ({ index: x.index, block: x.block, status: "pending", result: null }))]).boundary?.context : undefined;
+    const result: TrialResult = { version: 1, status: "complete", handId: t.handId, rated: true, reasons: [], decisions: [], button: p.buttonSeat, smallBlind: level.smallBlind, bigBlind: level.bigBlind,
+      positions: { buttonSeat: p.buttonSeat, smallBlindSeat: p.smallBlindSeat, bigBlindSeat: p.bigBlindSeat },
+      ...(handed ? { context: { schema: CONTEXT_SCHEMA, digest: digest(handed) } } : {}),
+      participants: alive.map(seat => ({ agentId: seats[seat]!, configHash: digest(agent(seats[seat]!)), modelId: agent(seats[seat]!).model.id, seat, sessionId: `${t.tableId}/s${seat}`, net: end[seat]! - stacks[seat]!, startStack: stacks[seat]!, endStack: end[seat]!,
+        flags: { seat, vpip: false, pfr: false, sawFlop: false, wentToShowdown: false, wonAtShowdown: false, postflop: { bets: 0, raises: 0, calls: 0, folds: 0, checks: 0 } } as never })) };
+    edit(result, hand);
+    previous = { ...p, bigBlindSeat: p.bigBlindSeat, dealt: alive.length };
+    stacks = [...end];
+    out.push({ index: t.index, block: t.block, status: "complete", result });
+  }
+  return out;
+}
+/** The same fixture with every entrant on the context-aware prompt six-max-tournament-v2. */
+export function contextConfig(blocks = 80, overrides: Partial<ExperimentConfig> = {}, levels = tournamentLevels): ExperimentConfig {
+  const base = sitAndGoConfig(blocks, overrides, levels), prompt = promptSpec("six-max-tournament-context");
+  return ExperimentConfigSchema.parse({ ...base, name: "Six-max sit-and-go fixture (tournament context)",
+    agents: base.agents.map(a => ({ ...a, promptVersion: prompt.version, promptDigest: digest([prompt.system, ACTION_JSON_SCHEMA]) })) });
 }

@@ -7,35 +7,16 @@ import { FakeScheduler } from "../src/table/scheduler";
 import { DEFAULT_TABLE_CONFIG } from "../src/table/types";
 import { blockSeed, canonical, digest, planExperiment, rotationsPerBlock, verifyManifest, type ExperimentManifest } from "../src/benchmark/plan";
 import { analyzeResults, type ResultRow } from "../src/benchmark/statistics";
-import type { TrialResult } from "../src/benchmark/result";
 import { blindLevel } from "../src/championship/state";
-import { nextPositions, type HandPositions } from "../src/championship/positions";
+import { nextPositions } from "../src/championship/positions";
 import { tournamentOutcome, tournamentProgress, type TournamentResult } from "../src/championship/tournament";
 import { benchmarkConfig, MASTER } from "./benchmark-helpers";
 import { elimination, headsUpConfig } from "./heads-up-helpers";
-import { sitAndGoConfig } from "./sit-and-go-helpers";
+import { sitAndGoConfig, syntheticRows as rows } from "./sit-and-go-helpers";
 import { ai, human } from "./helpers";
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 
-/** Synthetic immutable results that follow the rules independently of tournamentProgress. */
-function rows(m: ExperimentManifest, ends: number[][], edit: (r: TrialResult, hand: number) => void = () => {}): ResultRow[] {
-  const match = m.matches![0]!, seats = m.schedule[0]!.seats, agent = (id: string) => m.config.agents.find(a => a.id === id)!;
-  let stacks = seats.map(() => m.config.rules.stack), previous: HandPositions | null = null;
-  return m.schedule.map((t, hand) => {
-    if (hand >= ends.length) return { index: t.index, block: t.block, status: "pending", result: null };
-    const alive = stacks.flatMap((n, seat) => n > 0 ? [seat] : []), level = blindLevel(m, hand);
-    const p = nextPositions(6, alive, previous, match.initialButton!), end = ends[hand]!;
-    const result: TrialResult = { version: 1, status: "complete", handId: t.handId, rated: true, reasons: [], decisions: [], button: p.buttonSeat, smallBlind: level.smallBlind, bigBlind: level.bigBlind,
-      positions: { buttonSeat: p.buttonSeat, smallBlindSeat: p.smallBlindSeat, bigBlindSeat: p.bigBlindSeat },
-      participants: alive.map(seat => ({ agentId: seats[seat]!, configHash: digest(agent(seats[seat]!)), modelId: agent(seats[seat]!).model.id, seat, sessionId: `${t.tableId}/s${seat}`, net: end[seat]! - stacks[seat]!, startStack: stacks[seat]!, endStack: end[seat]!,
-        flags: { seat, vpip: false, pfr: false, sawFlop: false, wentToShowdown: false, wonAtShowdown: false, postflop: { bets: 0, raises: 0, calls: 0, folds: 0, checks: 0 } } as never })) };
-    edit(result, hand);
-    previous = { ...p, bigBlindSeat: p.bigBlindSeat, dealt: alive.length };
-    stacks = [...end];
-    return { index: t.index, block: t.block, status: "complete", result };
-  });
-}
 const progress = (m: ExperimentManifest, r: ResultRow[]) => tournamentProgress(m, m.matches![0]!, r);
 const done = (m: ExperimentManifest, r: ResultRow[]) => progress(m, r).result! as TournamentResult;
 const placeOf = (m: ExperimentManifest, res: TournamentResult, seat: number) => (res.placements ?? res.diagnostic!.placements).find(p => p.agentId === m.schedule[0]!.seats[seat])!;

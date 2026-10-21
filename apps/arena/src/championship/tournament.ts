@@ -1,6 +1,7 @@
-import type { ExperimentManifest, MatchPlan } from "../benchmark/plan";
+import { digest, type ExperimentManifest, type MatchPlan } from "../benchmark/plan";
 import type { HandBoundary } from "../benchmark/runner";
 import type { ResultRow } from "../benchmark/statistics";
+import { buildHandContext, CONTEXT_SCHEMA, tournamentContextEnabled, type EliminationRecord } from "./context";
 import { nextPositions, type HandPositions } from "./positions";
 import { blindLevel, type MatchResult, type MatchState } from "./state";
 
@@ -33,7 +34,9 @@ export interface TournamentResult extends MatchResult {
 export function tournamentProgress(manifest:ExperimentManifest,match:MatchPlan,rows:ResultRow[]):{result:TournamentResult|null;next:number|null;boundary:HandBoundary|null} {
   const seats=manifest.schedule[match.trials[0]!]!.seats,start=manifest.config.rules.stack,total=seats.length*start;
   const stacks:Record<string,number>=Object.fromEntries(seats.map(id=>[id,start])),net:Record<string,number>=Object.fromEntries(seats.map(id=>[id,0]));
-  const eliminations:Elimination[]=[],uncertifiedTrials:number[]=[],placed:Record<string,Placement>={};
+  const eliminations:Elimination[]=[],uncertifiedTrials:number[]=[],placed:Record<string,Placement>={},history:EliminationRecord[]=[];
+  // v2 prompts receive the hand-start context; it is rebuilt here from the same prefix for every hand.
+  const withContext=tournamentContextEnabled(manifest),contextNow=()=>buildHandContext(manifest,seats,stacks,hands,history);
   let hands=0,previous:HandPositions|null=null,champion:string|null=null;
   const finish=(status:"complete"|"invalid",reasons:string[]=[])=>{
     const certification=status==="complete"?uncertifiedTrials.length?"uncertified" as const:"certified" as const:null;
@@ -52,7 +55,7 @@ export function tournamentProgress(manifest:ExperimentManifest,match:MatchPlan,r
     if(t.seats.some((id,seat)=>seats[seat]!==id))return finish("invalid",["seat-assignment-mismatch"]);
     const alive=seats.flatMap((id,seat)=>stacks[id]!>0?[seat]:[]),level=blindLevel(manifest,hands);
     const positions=nextPositions(seats.length,alive,previous,match.initialButton);
-    if(row?.status==="pending")return {result:null,next:index,boundary:{stacks:seats.map(id=>stacks[id]!),button:positions.buttonSeat,smallBlind:level.smallBlind,bigBlind:level.bigBlind,positions}};
+    if(row?.status==="pending")return {result:null,next:index,boundary:{stacks:seats.map(id=>stacks[id]!),button:positions.buttonSeat,smallBlind:level.smallBlind,bigBlind:level.bigBlind,positions,...(withContext?{context:contextNow()}:{})}};
     const r=row?.result;
     if(row?.status!=="complete" || r?.status!=="complete")return finish("invalid",["incomplete-or-interrupted-hand"]);
     const integrity=r.reasons.filter(x=>!UNCERTIFIED_REASONS.has(x));
@@ -62,6 +65,8 @@ export function tournamentProgress(manifest:ExperimentManifest,match:MatchPlan,r
     if(r.participants.length!==alive.length || new Set(r.participants.map(p=>p.seat)).size!==alive.length || r.participants.some(p=>!alive.includes(p.seat)))return finish("invalid",["participant-mismatch"]);
     const p0=r.positions;
     if(r.smallBlind!==level.smallBlind || r.bigBlind!==level.bigBlind || !p0 || r.button!==positions.buttonSeat || p0.buttonSeat!==positions.buttonSeat || p0.smallBlindSeat!==positions.smallBlindSeat || p0.bigBlindSeat!==positions.bigBlindSeat)return finish("invalid",["blind-schedule-mismatch"]);
+    // The recorded hand-start context must be exactly what this prefix implies (and absent without a v2 prompt).
+    if(withContext?r.context?.schema!==CONTEXT_SCHEMA || r.context.digest!==digest(contextNow()):r.context!==undefined)return finish("invalid",["context-mismatch"]);
     const startStacks:Record<string,number>={};
     for(const p of r.participants) {
       if(seats[p.seat]!==p.agentId || p.startStack!==stacks[p.agentId] || !Number.isSafeInteger(p.endStack) || p.endStack!<0 || (p.endStack!-p.startStack!)!==p.net)return finish("invalid",["stack-snapshot-mismatch"]);
@@ -75,6 +80,7 @@ export function tournamentProgress(manifest:ExperimentManifest,match:MatchPlan,r
     for(const id of busted) {
       const better=busted.filter(o=>startStacks[o]!>startStacks[id]!).length,equal=busted.filter(o=>startStacks[o]===startStacks[id]).length;
       placed[id]={agentId:id,place:survivors+1+better,shared:equal>1,eliminatedInHand:hands,startStack:startStacks[id]!};
+      history.push({hand:hands,agentId:id,place:survivors+1+better,shared:equal>1});
     }
     if(busted.length)eliminations.push({hand:hands,trial:index,agents:[...busted].sort(),startStacks:Object.fromEntries(busted.map(id=>[id,startStacks[id]!]))});
     previous={buttonSeat:p0.buttonSeat,smallBlindSeat:p0.smallBlindSeat,bigBlindSeat:p0.bigBlindSeat!,dealt:alive.length};

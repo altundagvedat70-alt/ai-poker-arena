@@ -10,10 +10,12 @@ export interface ParticipantResult { agentId: string; configHash: string | null;
 export interface BenchmarkDecision { agentId: string; configHash: string | null; category: DecisionCategory; source: string; latencyMs: number; accountedNano: number; reportedNano: number | null; estimatedNano: number | null }
 export interface TrialResult { version: 1; status: "complete" | "invalid"; handId: string; rated: boolean; reasons: string[]; participants: ParticipantResult[]; decisions: BenchmarkDecision[]; button?:number;smallBlind?:number;bigBlind?:number;
   /** Sit-and-go only: the recorded positions the next hand's rotation is derived from. */
-  positions?:{buttonSeat:number;smallBlindSeat:number|null;bigBlindSeat:number|null} }
+  positions?:{buttonSeat:number;smallBlindSeat:number|null;bigBlindSeat:number|null};
+  /** Context-aware sit-and-go only: the digest of the hand-start context every dealt-in agent received. */
+  context?:{schema:"tournament-context-v1";digest:string} }
 
 /** `seated` names the seats dealt in; it defaults to every planned seat (eliminated tournament seats stay empty). */
-export async function buildTrialResult(db: ArenaDb, manifest: ExperimentManifest, trial: TrialPlan, seated: number[] = trial.seats.map((_, seat) => seat)): Promise<TrialResult> {
+export async function buildTrialResult(db: ArenaDb, manifest: ExperimentManifest, trial: TrialPlan, seated: number[] = trial.seats.map((_, seat) => seat), context?: TrialResult["context"]): Promise<TrialResult> {
   const [hand] = await db.select().from(schema.hands).where(eq(schema.hands.id, trial.handId));
   if (!hand || hand.status !== "complete") throw new Error("Trial hand is incomplete");
   const [table] = await db.select().from(schema.arenaTables).where(eq(schema.arenaTables.id, trial.tableId));
@@ -54,5 +56,6 @@ export async function buildTrialResult(db: ArenaDb, manifest: ExperimentManifest
   const reasons = ratedEligibility({ recordingComplete: table?.recordingStatus === "valid", replayVerified: replay.identical && replay.seedVerified,
     configurationMatches, conserved, unmatchedActions, human: ps.some(p => p.session.occupantKind === "human"), categories: decisionResults.map(d => d.category) });
   return { version: 1, status: "complete", handId: trial.handId, rated: reasons.length === 0, reasons, participants, decisions: decisionResults,button:hand.buttonSeat,smallBlind:hand.smallBlind,bigBlind:hand.bigBlind,
-    ...(manifest.config.championship?.format==="sit-and-go" ? { positions:{ buttonSeat:hand.buttonSeat,smallBlindSeat:hand.smallBlindSeat,bigBlindSeat:hand.bigBlindSeat } } : {}) };
+    ...(manifest.config.championship?.format==="sit-and-go" ? { positions:{ buttonSeat:hand.buttonSeat,smallBlindSeat:hand.smallBlindSeat,bigBlindSeat:hand.bigBlindSeat } } : {}),
+    ...(context ? { context } : {}) };
 }

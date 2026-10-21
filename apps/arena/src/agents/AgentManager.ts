@@ -17,6 +17,12 @@ export interface AgentManagerOptions {
   agentFor: (occupant: Extract<OccupantSpec, { kind: "ai" }>) => DecisionMaker;
   /** Hold a decision until this long after the turn began, so spectators can follow fast models. */
   minThinkDisplayMs: number;
+  /**
+   * Adds authorized context to each decision snapshot (tournament play). It must return a complete view;
+   * throwing fails the decision closed: nothing is dispatched and `onViewFailure` is called.
+   */
+  prepareView?: (view: AgentView) => AgentView;
+  onViewFailure?: () => void;
   /** Called after each decision is applied (or dropped). */
   onDecision?: (decision: AgentDecision, outcome: "applied" | "stale" | "rejected") => void;
 }
@@ -57,7 +63,11 @@ export class AgentManager {
   private onTurn(notice: TurnNotice): void {
     if (notice.occupant.kind !== "ai") return;
     // Snapshot now, inside the turn: the view must describe this exact turn.
-    const view = projectForAgent(this.options.actor.projectionSource(), notice.seat);
+    let view = projectForAgent(this.options.actor.projectionSource(), notice.seat);
+    if (this.options.prepareView) {
+      try { view = this.options.prepareView(view); }
+      catch { this.options.onViewFailure?.(); return; }
+    }
     const startedAt = this.options.scheduler.now();
     const controller = new AbortController();
     this.inFlight.set(notice.turnId, controller);

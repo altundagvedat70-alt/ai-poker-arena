@@ -11,6 +11,8 @@ import { TableActor } from "../table/TableActor";
 import { RealScheduler } from "../table/scheduler";
 import { DEFAULT_TABLE_CONFIG } from "../table/types";
 import type { BlindPlan } from "@arena/engine-adapter";
+import type { AgentView, TournamentHandContext } from "@arena/protocol";
+import { attachTournamentContext, CONTEXT_SCHEMA, tournamentContextEnabled } from "../championship/context";
 import { InformationCheck } from "../runs/shared";
 import { blockSeed, digest, type ExperimentManifest, type TrialPlan } from "./plan";
 import { buildTrialResult, type TrialResult } from "./result";
@@ -55,10 +57,14 @@ export async function runExperiment(db: ArenaDb, id: string, options: BenchmarkR
 }
 
 /** Verified state carried into the next single-hand table. A zero stack is an eliminated entrant's empty seat. */
-export interface HandBoundary { stacks:number[];button:number;smallBlind:number;bigBlind:number;positions?:BlindPlan }
+export interface HandBoundary { stacks:number[];button:number;smallBlind:number;bigBlind:number;positions?:BlindPlan;
+  /** Authoritative hand-start tournament context, for context-aware prompts only. */
+  context?:TournamentHandContext }
 export async function runTrial(db: ArenaDb, manifest: ExperimentManifest, trial: TrialPlan, seed: string, lease: TableLease, options: BenchmarkRunOptions, stopped: () => boolean, boundary?:HandBoundary): Promise<TrialResult> {
   const c = manifest.config;
   if (seedCommitment(seed, trial.handId) !== trial.commitment) throw new Error("Seed does not match immutable plan");
+  if (tournamentContextEnabled(manifest) !== !!boundary?.context) throw new Error("Tournament context does not match the prompt version");
+  const handContext = boundary?.context;
   const budget = await PostgresBudget.open(db, lease, c.budget.capNano / 1e9, c.budget.perDecisionNano / 1e9, c.budget.accountId, manifest.id);
   let actor: TableActor | undefined, manager: AgentManager | undefined, recorder: HandRecorder | undefined;
   let mock: Awaited<ReturnType<typeof startMockOpenRouter>> | undefined;
@@ -107,18 +113,20 @@ export async function runTrial(db: ArenaDb, manifest: ExperimentManifest, trial:
       if (failed || stopped()) throw new Error("Experiment infrastructure unavailable");
       if (info.leaks.length) { fail(); throw new Error("Information isolation failed"); }
     };
-    const agents = new Map(configs.map(a => [a.id, new PokerAgent(a.id, a.model, { gameMode:c.rules.variant==="heads-up-nlhe"?c.championship?.mode==="elimination"?"heads-up-elimination":"heads-up-cash":c.championship?.format==="sit-and-go"?"six-max-tournament":undefined,client, budget, telemetry, timeoutMs: c.rules.timeoutMs, dataCollection: "deny", beforeDispatch: ready, onInfrastructureFailure: fail })]));
+    const agents = new Map(configs.map(a => [a.id, new PokerAgent(a.id, a.model, { gameMode:c.rules.variant==="heads-up-nlhe"?c.championship?.mode==="elimination"?"heads-up-elimination":"heads-up-cash":c.championship?.format==="sit-and-go"?tournamentContextEnabled(manifest)?"six-max-tournament-context":"six-max-tournament":undefined,client, budget, telemetry, timeoutMs: c.rules.timeoutMs, dataCollection: "deny", beforeDispatch: ready, onInfrastructureFailure: fail })]));
     configs.forEach((a, seat) => actor!.setSeatPolicy(seat, { refill: seated.includes(seat) ? { kind: "ai", agentId: a.id, modelId: a.model.id, label: "Private benchmark agent" } : null, claimable: false }));
     manager = new AgentManager({ actor, scheduler, agentFor: occupant => {
       const a = agents.get(occupant.agentId); if (!a || a.model.id !== occupant.modelId) throw new Error("Unplanned participant"); return a;
-    }, minThinkDisplayMs: 0 });
+    }, minThinkDisplayMs: 0,
+      // Each decision snapshot gains this hand's context; an inconsistent snapshot stops the hand before dispatch.
+      ...(handContext ? { prepareView: (view: AgentView) => attachTournamentContext(view, handContext), onViewFailure: fail } : {}) });
     manager.start(); await ready(); actor.start(); await done;
     manager.stop(); actor.stop(); await manager.idle();
     await audits; await recorder.assertHealthy(); await lease.assertOwner();
     if (failed || stopped() || !ended || info.leaks.length) throw new Error("Experiment recording incomplete");
     await budget.close();
     await recorder.complete(1);
-    const result = await buildTrialResult(db, manifest, trial, seated);
+    const result = await buildTrialResult(db, manifest, trial, seated, handContext ? { schema: CONTEXT_SCHEMA, digest: digest(handContext) } : undefined);
     if(boundary && result.participants.some(p=>p.startStack!==boundary.stacks[p.seat]))throw new Error("Boundary stack snapshot mismatch");
     await new ExperimentStore(db).finish(manifest.id, trial.index, result, lease);
     return result;
