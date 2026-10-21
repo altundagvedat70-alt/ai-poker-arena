@@ -135,27 +135,28 @@ describe.skipIf(!available)("six-max sit-and-go tournaments (disposable PostgreS
     expect(await continuousDifferential(h.db,manifest,played)).toEqual([]);await reconciled(h.db,manifest.id);
     console.log(JSON.stringify({continuousDifferential:"recorded",hands:played.length,eliminations:o.eliminations.map(e=>[e.hand,...Object.values(e.startStacks)]),differences:0}));
   });
-  it("ranks a same-hand bust-out by starting stack and shares places between equal stacks",async()=>{
-    // Folding at the opening level leaves unequal stacks for the first multi-way shove. Masters are tried in a fixed order.
-    let found:{o:Outcome;multi:Outcome["eliminations"][number];master:string}|undefined;
-    for(let i=0;i<8&&!found;i++) {
-      const master=(0x40+i).toString(16).repeat(32),t=await setup(sitAndGoConfig(),master);
-      await runChampionship(t.h.db,t.manifest.id,{seedKey:SEED_KEY,mock:blindShove});await reconciled(t.h.db,t.manifest.id);
-      const {o}=await outcome(t.h.db,t.manifest.id),multi=o.eliminations.find(e=>e.agents.length>1&&new Set(Object.values(e.startStacks)).size>1);
-      expect(o.certification).toBe("certified");if(multi)found={o,multi,master};
+  it("ranks same-hand bust-outs by starting stack and shares places between equal stacks",async()=>{
+    // Decks follow the experiment ID, so search a fixed list of masters until both kinds of same-hand bust-out occur,
+    // and check the placement rule on every elimination event seen on the way.
+    let unequal:string|undefined,equal:string|undefined,checked=0;
+    for(let i=0;i<10&&!(unequal&&equal);i++)for(const policy of [blindShove,shove]) {
+      const master=(0x40+i).toString(16).repeat(32),t=await setup({...sitAndGoConfig(),budget:{...sitAndGoConfig().budget,authorizationId:`phase4-bust-${i}-${policy===shove}`}},master);
+      await runChampionship(t.h.db,t.manifest.id,{seedKey:SEED_KEY,mock:policy});await reconciled(t.h.db,t.manifest.id);
+      const {o}=await outcome(t.h.db,t.manifest.id);expect(o.certification).toBe("certified");
+      const place=(id:string)=>o.standings!.find(s=>s.agentId===id)!;
+      for(const e of o.eliminations) {
+        const survivors=6-o.eliminations.filter(x=>x.hand<=e.hand).reduce((n,x)=>n+x.agents.length,0);
+        for(const x of e.agents) {
+          const better=e.agents.filter(y=>e.startStacks[y]!>e.startStacks[x]!).length,ties=e.agents.filter(y=>e.startStacks[y]===e.startStacks[x]!).length;
+          expect(place(x)).toMatchObject({place:survivors+1+better,shared:ties>1,eliminatedInHand:e.hand,startStack:e.startStacks[x]});checked++;
+        }
+        const stacks=new Set(Object.values(e.startStacks));
+        if(e.agents.length>1&&stacks.size>1)unequal??=`master ${master.slice(0,2)} hand ${e.hand}: ${JSON.stringify(e.startStacks)} -> ${e.agents.map(x=>place(x).place).join("/")}`;
+        if(e.agents.length>1&&stacks.size<e.agents.length)equal??=`master ${master.slice(0,2)} hand ${e.hand}: ${JSON.stringify(e.startStacks)} -> ${e.agents.map(x=>place(x).place).join("/")}`;
+      }
     }
-    expect(found).toBeDefined();const {o:a,multi}=found!;
-    for(const x of multi.agents)for(const y of multi.agents) {
-      const px=a.standings!.find(s=>s.agentId===x)!,py=a.standings!.find(s=>s.agentId===y)!;
-      if(multi.startStacks[x]!>multi.startStacks[y]!)expect(px.place).toBeLessThan(py.place);
-      if(multi.startStacks[x]===multi.startStacks[y])expect(px.place).toBe(py.place);
-    }
-    // Everyone shoves the first hand: all bust-outs there started with 20 chips and share one place.
-    const equal=await setup(sitAndGoConfig());await runChampionship(equal.h.db,equal.manifest.id,{seedKey:SEED_KEY,mock:shove});await reconciled(equal.h.db,equal.manifest.id);
-    const b=(await outcome(equal.h.db,equal.manifest.id)).o,first=b.eliminations[0]!;
-    expect(b.certification).toBe("certified");expect(first.hand).toBe(1);expect(new Set(Object.values(first.startStacks))).toEqual(new Set([20]));
-    const shared=b.standings!.filter(s=>first.agents.includes(s.agentId));expect(new Set(shared.map(s=>s.place)).size).toBe(1);expect(shared.every(s=>s.shared===(first.agents.length>1))).toBe(true);
-    console.log(JSON.stringify({sameHandBustOut:{master:found!.master.slice(0,2),hand:multi.hand,startStacks:multi.startStacks,places:multi.agents.map(x=>a.standings!.find(s=>s.agentId===x)!.place)},equalStacks:{hand:1,busted:first.agents.length,place:shared[0]!.place}}));
+    expect(unequal).toBeDefined();expect(equal).toBeDefined();
+    console.log(JSON.stringify({sameHandBustOuts:{unequal,equal,placementsChecked:checked}}));
   });
   it("never crowns a chip leader when the hand cap is reached with several survivors",async()=>{
     const {h,manifest,store}=await setup(sitAndGoConfig(6));
@@ -165,8 +166,11 @@ describe.skipIf(!available)("six-max sit-and-go tournaments (disposable PostgreS
     expect((await store.results(manifest.id)).every(x=>x.status==="complete")).toBe(true);await reconciled(h.db,manifest.id);
   });
   it("keeps corrected and timed-out decisions as an uncertified, diagnostic-only outcome",async()=>{
+    // The model in seat 0 always answers with an amount below the legal minimum (clamped: "corrected");
+    // the model in seat 1 always answers after its deadline (fallback_timeout). Everyone else plays normally.
     const c=sitAndGoConfig();c.rules.timeoutMs=100;const {h,manifest}=await setup(c);
-    await runChampionship(h.db,manifest.id,{seedKey:SEED_KEY,mock:{behavior:q=>q.n===3?{kind:"out_of_range"}:q.n===7?{kind:"slow",delayMs:400,then:{kind:"legal"}}:selective.behavior(q)}});
+    const seat=(q:RecordedRequest)=>Number(/You: Seat (\d)/.exec(q.body.messages.at(-1)?.content??"")?.[1]);
+    await runChampionship(h.db,manifest.id,{seedKey:SEED_KEY,mock:{behavior:q=>seat(q)===0?{kind:"out_of_range"}:seat(q)===1?{kind:"slow",delayMs:400,then:{kind:"legal"}}:selective.behavior(q)}});
     const {r,o}=await outcome(h.db,manifest.id);
     expect(r.persistedStatus).toBe("complete");
     expect(o).toMatchObject({status:"complete",certification:"uncertified",official:false,winner:null,standings:null,rankings:null});
