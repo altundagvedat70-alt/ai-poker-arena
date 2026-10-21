@@ -1,3 +1,4 @@
+import { agentIdentity } from "@arena/ai";
 import { sql } from "drizzle-orm";
 import { type ArenaDb } from "@arena/db";
 import { digest, rotationsPerBlock, type ExperimentManifest } from "./plan";
@@ -30,7 +31,7 @@ export function analyzeResults(manifest: ExperimentManifest, rows: ResultRow[]) 
   if (new Set(rows.map(r => r.index)).size !== rows.length || rows.some(r => !Number.isInteger(r.index) || manifest.schedule[r.index]?.block !== r.block)) throw new Error("Invalid or duplicate experiment observations");
   const blocks = new Map<number,ResultRow[]>();
   for (const r of rows) { const group=blocks.get(r.block) ?? []; group.push(r); blocks.set(r.block,group); }
-  const identities = new Map(manifest.config.agents.map(a => [a.id,{ hash:digest(a), modelId:a.model.id }]));
+  const identities = new Map(manifest.config.agents.map(a => [a.id,{ hash:digest(a), modelId:agentIdentity(a).modelId }]));
   const rotations=rotationsPerBlock(manifest), players=manifest.config.rules.variant==="6-max-nlhe"?6:2;
   const elimination=manifest.config.championship?.mode==="elimination";
   // A sit-and-go deals in only its surviving entrants; every other design deals in every seat.
@@ -63,7 +64,7 @@ export function analyzeResults(manifest: ExperimentManifest, rows: ResultRow[]) 
     // Diagnostics intentionally include excluded completed trials. Their costs/decisions
     // must not disappear with performance exclusions. Cost/100 uses that same hand set.
     const diagnosticHands = allComplete.reduce((n,r) => n+r.result!.participants.filter(p => p.agentId === agent.id).length,0);
-    return { agentId: agent.id, configHash: digest(agent), modelId: agent.model.id, hands: ps.length, netChips: ps.reduce((n,p) => n+p.net,0), bbPer100: !elimination && means.length ? mean(means) : null,
+    return { agentId: agent.id, configHash: digest(agent), modelId: agentIdentity(agent).modelId, hands: ps.length, netChips: ps.reduce((n,p) => n+p.net,0), bbPer100: !elimination && means.length ? mean(means) : null,
       ci95BbPer100: enough ? clusterInterval(means) : null, vpip: ratio(sum(f => Number(f.vpip)),ps.length), pfr: ratio(sum(f => Number(f.pfr)),ps.length),
       aggressionFactor: ratio(bets,calls), aggressionFrequency: ratio(bets,bets+calls+folds), sawFlop: ratio(flops,ps.length), wentToShowdown: ratio(showdowns,flops), wonAtShowdown: ratio(sum(f => Number(f.wonAtShowdown)),showdowns),
       decisions: ds.length, latency: { meanMs: latency.length ? mean(latency) : null, p50Ms: latency.length ? latency[Math.ceil(latency.length*.5)-1]! : null, p95Ms: latency.length ? latency[Math.ceil(latency.length*.95)-1]! : null },

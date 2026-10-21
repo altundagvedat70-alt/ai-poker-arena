@@ -1,5 +1,6 @@
 import type { ArenaDb } from "@arena/db";
-import { AgentTelemetry, PokerAgent, OpenRouterClient, type PokerMode } from "@arena/ai";
+import { AgentTelemetry, OpenRouterClient, agentIdentity, type PokerMode } from "@arena/ai";
+import { createDecisionMaker } from "../agents/factory";
 import { startMockOpenRouter, type MockOptions } from "@arena/mock-openrouter";
 import { seedCommitment } from "@arena/engine-adapter";
 import { AgentManager } from "../agents/AgentManager";
@@ -69,7 +70,7 @@ export function trialTable(manifest: ExperimentManifest, trial: TrialPlan, seed:
   { scheduler, seeds: () => seed, ids: () => seq++ < seated.length ? `${trial.tableId}/session/${seq-1}` : trial.handId,
     initialStacks:boundary?.stacks,initialBlinds:boundary?boundary.positions??{buttonSeat:boundary.button,smallBlindSeat:boundary.button,bigBlindSeat:1-boundary.button}:undefined });
   const configs = trial.seats.map(id => c.agents.find(a => a.id === id)!);
-  configs.forEach((a, seat) => actor.setSeatPolicy(seat, { refill: seated.includes(seat) ? { kind: "ai", agentId: a.id, modelId: a.model.id, label: "Private benchmark agent" } : null, claimable: false }));
+  configs.forEach((a, seat) => actor.setSeatPolicy(seat, { refill: seated.includes(seat) ? { kind: "ai", agentId: a.id, modelId: agentIdentity(a).modelId, label: "Private benchmark agent" } : null, claimable: false }));
   return { actor, seated, configs };
 }
 /** The prompt mode a planned experiment's agents use. */
@@ -101,7 +102,7 @@ export async function runTrial(db: ArenaDb, manifest: ExperimentManifest, trial:
     const localActor = actor;
     recorder = new HandRecorder(db, fail, tx => lease.guard(tx), r => {
       const a = configs[r.seat];
-      return r.occupant.kind === "ai" && r.occupant.agentId === a?.id && r.occupant.modelId === a.model.id ? digest(a) : null;
+      return r.occupant.kind === "ai" && r.occupant.agentId === a?.id && r.occupant.modelId === agentIdentity(a).modelId ? digest(a) : null;
     });
     await recorder.registerTable(actor.config, lease.key, true);
     actor.subscribe(recorder);
@@ -126,9 +127,10 @@ export async function runTrial(db: ArenaDb, manifest: ExperimentManifest, trial:
       if (failed || stopped()) throw new Error("Experiment infrastructure unavailable");
       if (info.leaks.length) { fail(); throw new Error("Information isolation failed"); }
     };
-    const agents = new Map(configs.map(a => [a.id, new PokerAgent(a.id, a.model, { gameMode:gameModeOf(manifest),client, budget, telemetry, timeoutMs: c.rules.timeoutMs, dataCollection: "deny", beforeDispatch: ready, onInfrastructureFailure: fail })]));
+    const agents = new Map(configs.map(a => [a.id, createDecisionMaker(a, { telemetry, timeoutMs: c.rules.timeoutMs,
+      llm: { gameMode:gameModeOf(manifest),client, budget, telemetry, timeoutMs: c.rules.timeoutMs, dataCollection: "deny", beforeDispatch: ready, onInfrastructureFailure: fail } })]));
     manager = new AgentManager({ actor, scheduler, agentFor: occupant => {
-      const a = agents.get(occupant.agentId); if (!a || a.model.id !== occupant.modelId) throw new Error("Unplanned participant"); return a;
+      const a = agents.get(occupant.agentId); if (!a || a.modelId !== occupant.modelId) throw new Error("Unplanned participant"); return a.maker;
     }, minThinkDisplayMs: 0,
       // Each decision snapshot gains this hand's context; an inconsistent snapshot stops the hand before dispatch.
       ...(handContext ? { prepareView: (view: AgentView) => attachTournamentContext(view, handContext), onViewFailure: fail } : {}) });

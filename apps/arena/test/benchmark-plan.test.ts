@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+
+import { agentIdentity } from "@arena/ai";import { describe, expect, it } from "vitest";
 import { verifySeedCommitment } from "@arena/engine-adapter";
 import { PROMPT_VERSION } from "@arena/ai";
 import { blockSeed, canonical, digest, planExperiment, verifyManifest } from "../src/benchmark/plan";
@@ -18,7 +19,7 @@ describe("immutable experiment planning and strict rating", () => {
     const other = planExperiment({...config,name:"different experiment"},MASTER);
     expect(blockSeed(MASTER,0,a.id)).not.toBe(blockSeed(MASTER,0,other.id));
     expect(JSON.stringify(a)).not.toContain(MASTER);
-    expect(() => { a.config.agents[0]!.model.maxTokens++; }).toThrow();
+    expect(() => { (a.config.agents[0] as Extract<typeof a.config.agents[number], { kind: "llm" }>).model.maxTokens++; }).toThrow();
     expect(() => verifyManifest({ ...a, name: "changed" },MASTER)).toThrow();
     expect(planExperiment(config,"33".repeat(32)).id).not.toBe(a.id);
   });
@@ -51,7 +52,7 @@ describe("paired-block statistical calculations", () => {
   function synthetic(blocks: number) {
     const manifest = planExperiment(benchmarkConfig({ blocks }),MASTER);
     const rows: ResultRow[] = manifest.schedule.map(t => ({ index: t.index, block: t.block, status: "complete", result: { version: 1, status: "complete", handId: t.handId, rated: true, reasons: [],
-      participants: t.seats.map((id,seat) => ({ agentId: id, configHash: digest(manifest.config.agents.find(a => a.id === id)), modelId: manifest.config.agents.find(a => a.id === id)!.model.id, seat, sessionId: `${t.index}/${seat}`, net: id === "agent-0" ? t.block*100 : id === "agent-1" ? -t.block*100 : 0,
+      participants: t.seats.map((id,seat) => ({ agentId: id, configHash: digest(manifest.config.agents.find(a => a.id === id)), modelId: agentIdentity(manifest.config.agents.find(a => a.id === id)!).modelId, seat, sessionId: `${t.index}/${seat}`, net: id === "agent-0" ? t.block*100 : id === "agent-1" ? -t.block*100 : 0,
         flags: { seat, vpip: true, pfr: false, sawFlop: true, wentToShowdown: true, wonAtShowdown: id === "agent-0", postflop: { bets: 2, raises: 1, calls: 2, checks: 1, folds: 0 } } })),
       decisions: t.seats.map(id => ({ agentId: id, configHash: digest(manifest.config.agents.find(a => a.id === id)), category: "valid-model", source: "model", latencyMs: 50, accountedNano: 1000000, reportedNano: 1000000, estimatedNano: null })) } }));
     return { manifest, rows };

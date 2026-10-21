@@ -6,10 +6,17 @@ import { PROMPT_VERSION, SYSTEM_PROMPT, ACTION_JSON_SCHEMA, promptSpec } from ".
 export const canonical = (value: unknown): string => JSON.stringify(value, (_k, v) => v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : v);
 export const digest = (value: unknown): string => createHash("sha256").update(canonical(value)).digest("hex");
 const nano = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
+const AgentIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/);
+const LlmAgentSchema = z.object({ id: AgentIdSchema, kind: z.literal("llm"), model: ModelConfigSchema,
+  promptVersion: z.string(), promptDigest: z.string().length(64) }).strict();
+/** A locally executed policy (no provider, no prompt). Only the Hunter baseline exists; a hybrid kind is not defined yet. */
+export const HUNTER_POLICY_VERSIONS = ["hunter-baseline-v1"] as const;
+const LocalAgentSchema = z.object({ id: AgentIdSchema, kind: z.literal("local"),
+  policy: z.object({ name: z.literal("hunter"), version: z.enum(HUNTER_POLICY_VERSIONS),
+    parameters: z.object({ pushFoldBb: z.number().int().min(3).max(30), betFraction: z.number().min(0.25).max(1.5), style: z.enum(["tight", "standard", "loose"]) }).strict() }).strict() }).strict();
 export const ExperimentConfigSchema = z.object({
   name: z.string().min(1).max(200),
-  agents: z.array(z.object({ id: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/), kind: z.literal("llm"), model: ModelConfigSchema,
-    promptVersion: z.string(), promptDigest: z.string().length(64) }).strict()).min(2).max(16),
+  agents: z.array(z.discriminatedUnion("kind", [LlmAgentSchema, LocalAgentSchema])).min(2).max(16),
   versions: z.object({ engineId: z.string().min(1), engineDigest: z.string().length(64), applicationCommit: z.string().regex(/^[0-9a-f]{40}$/), applicationDigest: z.string().length(64), node: z.string().min(1) }).strict(),
   rules: z.object({ variant: z.enum(["6-max-nlhe","heads-up-nlhe"]), smallBlind: nano, bigBlind: nano, stack: nano, timeoutMs: z.number().int().min(100).max(120000), graceMs: z.number().int().min(0).max(30000) }).strict(),
   blocks: z.number().int().min(1).max(10000),
@@ -34,11 +41,19 @@ export const ExperimentConfigSchema = z.object({
   }
   // A sit-and-go may use the original tournament prompt or the context-aware v2, but never a mix.
   const prompts=(sitAndGo ? ["six-max-tournament","six-max-tournament-context"] as const : [hu ? championship?.mode==="elimination" ? "heads-up-elimination" : "heads-up-cash" : undefined] as const).map(m=>promptSpec(m));
-  if(!prompts.some(prompt=>c.agents.every(a=>a.promptVersion===prompt.version && a.promptDigest===digest([prompt.system,ACTION_JSON_SCHEMA]))))ctx.addIssue({code:"custom",message:"Prompt version/digest does not match game mode, or entrants use different prompts"});
+  const llm=c.agents.flatMap(a=>a.kind==="llm"?[a]:[]);
+  if(!prompts.some(prompt=>llm.every(a=>a.promptVersion===prompt.version && a.promptDigest===digest([prompt.system,ACTION_JSON_SCHEMA]))))ctx.addIssue({code:"custom",message:"Prompt version/digest does not match game mode, or entrants use different prompts"});
+  // A local policy always reads the typed tournament context, so every LLM in the same sit-and-go must see it too.
+  if(sitAndGo && llm.length<c.agents.length && llm.some(a=>a.promptVersion!==promptSpec("six-max-tournament-context").version))ctx.addIssue({code:"custom",message:"A sit-and-go with local agents requires every LLM entrant on six-max-tournament-v2"});
   if (c.rules.bigBlind < c.rules.smallBlind || c.rules.stack < c.rules.bigBlind * 2 || c.rules.stack * 6 > Number.MAX_SAFE_INTEGER) ctx.addIssue({ code: "custom", message: "Invalid blinds or stacks" });
   if (c.budget.perDecisionNano > c.budget.capNano) ctx.addIssue({ code: "custom", message: "Decision cap exceeds experiment authorization" });
 });
 export type ExperimentConfig = z.infer<typeof ExperimentConfigSchema>;
+export type ExperimentAgent = ExperimentConfig["agents"][number];
+/** The model ID an entrant records (a pseudo ID naming the policy for local agents) and the version its decisions record. */
+export function agentIdentity(a: ExperimentAgent): { modelId: string; decisionVersion: string } {
+  return a.kind === "llm" ? { modelId: a.model.id, decisionVersion: a.promptVersion } : { modelId: `local/${a.policy.version}`, decisionVersion: a.policy.version };
+}
 
 /** Actual effective AI configuration for new ordinary-session recordings. */
 export function pokerAgentConfigHash(model: import("./registry").ModelConfig, timeoutMs: number, mode?:import("./prompt").PokerMode): string {

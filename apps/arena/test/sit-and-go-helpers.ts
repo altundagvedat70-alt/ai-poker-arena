@@ -8,6 +8,7 @@ import { nextPositions, type HandPositions } from "../src/championship/positions
 import { blindLevel } from "../src/championship/state";
 import { tournamentProgress } from "../src/championship/tournament";
 import { benchmarkConfig } from "./benchmark-helpers";
+import { agentIdentity } from "@arena/ai";
 
 /**
  * Decks depend on the experiment ID, which pins the source fingerprint, so every commit reshuffles them.
@@ -74,7 +75,7 @@ export function syntheticRows(m: ExperimentManifest, ends: number[][], edit: (r:
     const result: TrialResult = { version: 1, status: "complete", handId: t.handId, rated: true, reasons: [], decisions: [], button: p.buttonSeat, smallBlind: level.smallBlind, bigBlind: level.bigBlind,
       positions: { buttonSeat: p.buttonSeat, smallBlindSeat: p.smallBlindSeat, bigBlindSeat: p.bigBlindSeat },
       ...(handed ? { context: { schema: CONTEXT_SCHEMA, digest: digest(handed) } } : {}),
-      participants: alive.map(seat => ({ agentId: seats[seat]!, configHash: digest(agent(seats[seat]!)), modelId: agent(seats[seat]!).model.id, seat, sessionId: `${t.tableId}/s${seat}`, net: end[seat]! - stacks[seat]!, startStack: stacks[seat]!, endStack: end[seat]!,
+      participants: alive.map(seat => ({ agentId: seats[seat]!, configHash: digest(agent(seats[seat]!)), modelId: agentIdentity(agent(seats[seat]!)).modelId, seat, sessionId: `${t.tableId}/s${seat}`, net: end[seat]! - stacks[seat]!, startStack: stacks[seat]!, endStack: end[seat]!,
         flags: { seat, vpip: false, pfr: false, sawFlop: false, wentToShowdown: false, wonAtShowdown: false, postflop: { bets: 0, raises: 0, calls: 0, folds: 0, checks: 0 } } as never })) };
     edit(result, hand);
     previous = { ...p, bigBlindSeat: p.bigBlindSeat, dealt: alive.length };

@@ -18,6 +18,7 @@ import {replayStoredHand} from "../src/recording/replay";
 import {MASTER,SEED_KEY} from "./benchmark-helpers";
 import {headsUpConfig,elimination} from "./heads-up-helpers";
 import {blindShove,loose,passive,selective,shove,sitAndGoConfig} from "./sit-and-go-helpers";
+import {agentIdentity} from "@arena/ai";
 
 const available=await testDatabaseAvailable(),cleanup:(()=>Promise<unknown>)[]=[];
 afterEach(async()=>{for(const f of cleanup.splice(0).reverse())await f();});
@@ -115,7 +116,7 @@ describe.skipIf(!available)("six-max sit-and-go tournaments (disposable PostgreS
     // Agents see only their own view: tournament prompt, no model identities, seeds or experiment identity.
     const prompts=seen.map(q=>JSON.stringify(q.body.messages));expect(prompts.length).toBe(r.benchmark.accounting.requests);
     expect(prompts.every(p=>p.includes("sit-and-go tournament")&&p.includes("6-max NLHE"))).toBe(true);
-    for(const secret of [manifest.id,MASTER,SEED_KEY,...manifest.config.agents.map(a=>a.model.id)])expect(prompts.some(p=>p.includes(secret))).toBe(false);
+    for(const secret of [manifest.id,MASTER,SEED_KEY,...manifest.config.agents.map(a=>agentIdentity(a).modelId)])expect(prompts.some(p=>p.includes(secret))).toBe(false);
     // Accounting: every request settled at the mock price and attributed to the actual participant.
     const accounting=await reconciled(h.db,manifest.id);expect(accounting.chargedNano).toBe(accounting.requests*100000);
     expect(Math.round(r.benchmark.agents.reduce((n,a)=>n+a.accountedCostUsd,0)*1e9)).toBe(accounting.chargedNano);

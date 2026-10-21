@@ -1,7 +1,7 @@
 import { describe,expect,it } from "vitest";
 import { EngineTable } from "@arena/engine-adapter";
 import { projectForAgent } from "@arena/projector";
-import { ACTION_JSON_SCHEMA,promptSpec,buildMessages } from "@arena/ai";
+import { ACTION_JSON_SCHEMA,promptSpec,buildMessages,agentIdentity } from "@arena/ai";
 import { TableActor } from "../src/table/TableActor";
 import { FakeScheduler } from "../src/table/scheduler";
 import { DEFAULT_TABLE_CONFIG,type HandEndRecord } from "../src/table/types";
@@ -97,7 +97,7 @@ describe("heads-up manifests and championship state",()=>{
     let p=matchProgress(m,match,rows);expect(p.boundary).toMatchObject({stacks:[20,20],smallBlind:1,bigBlind:2});
     const hand=(index:number,ends:number[],starts:number[])=>{
       const t=m.schedule[index]!,level=index<2?{smallBlind:1,bigBlind:2}:{smallBlind:2,bigBlind:4};
-      rows[index]={index,block:t.block,status:"complete",result:{version:1,status:"complete",handId:t.handId,rated:true,reasons:[],decisions:[],button:t.button,...level,participants:t.seats.map((id,seat)=>({agentId:id,modelId:m.config.agents[seat]!.model.id,configHash:digest(m.config.agents[seat]),seat,sessionId:`s${index}-${seat}`,net:ends[seat]!-starts[seat]!,startStack:starts[seat],endStack:ends[seat],flags:{seat,vpip:false,pfr:false,sawFlop:false,wentToShowdown:false,wonAtShowdown:false,postflop:{bets:0,raises:0,calls:0,checks:0,folds:0}}}))}};
+      rows[index]={index,block:t.block,status:"complete",result:{version:1,status:"complete",handId:t.handId,rated:true,reasons:[],decisions:[],button:t.button,...level,participants:t.seats.map((id,seat)=>({agentId:id,modelId:agentIdentity(m.config.agents[seat]!).modelId,configHash:digest(m.config.agents[seat]),seat,sessionId:`s${index}-${seat}`,net:ends[seat]!-starts[seat]!,startStack:starts[seat],endStack:ends[seat],flags:{seat,vpip:false,pfr:false,sawFlop:false,wentToShowdown:false,wonAtShowdown:false,postflop:{bets:0,raises:0,calls:0,checks:0,folds:0}}}))}};
     };
     hand(0,[21,19],[20,20]);hand(1,[22,18],[21,19]);p=matchProgress(m,match,rows);expect(p.boundary).toMatchObject({stacks:[22,18],smallBlind:2,bigBlind:4});
     hand(2,[40,0],[22,18]);p=matchProgress(m,match,rows);expect(p.result).toMatchObject({status:"complete",winner:match.agents[0],hands:3});
@@ -118,7 +118,7 @@ describe("heads-up manifests and championship state",()=>{
   });
   it("computes heads-up cash uncertainty from 90 paired blocks rather than 180 correlated hands",()=>{
     const m=planExperiment(headsUpConfig(undefined,2,90),MASTER);
-    const rows:ResultRow[]=m.schedule.map(t=>({index:t.index,block:t.block,status:"complete",result:{version:1,status:"complete",handId:t.handId,rated:true,reasons:[],decisions:[],participants:t.seats.map((id,seat)=>{const a=m.config.agents.find(a=>a.id===id)!;return {agentId:id,modelId:a.model.id,configHash:digest(a),seat,sessionId:`s${t.index}-${seat}`,net:(id===m.config.agents[0]!.id?1:-1)*t.block*2,flags:{seat,vpip:true,pfr:false,sawFlop:true,wentToShowdown:true,wonAtShowdown:false,postflop:{bets:1,raises:0,calls:1,checks:0,folds:0}}};})}}));
+    const rows:ResultRow[]=m.schedule.map(t=>({index:t.index,block:t.block,status:"complete",result:{version:1,status:"complete",handId:t.handId,rated:true,reasons:[],decisions:[],participants:t.seats.map((id,seat)=>{const a=m.config.agents.find(a=>a.id===id)!;return {agentId:id,modelId:agentIdentity(a).modelId,configHash:digest(a),seat,sessionId:`s${t.index}-${seat}`,net:(id===m.config.agents[0]!.id?1:-1)*t.block*2,flags:{seat,vpip:true,pfr:false,sawFlop:true,wentToShowdown:true,wonAtShowdown:false,postflop:{bets:1,raises:0,calls:1,checks:0,folds:0}}};})}}));
     const report=analyzeResults(m,rows);expect(report.ratedBlocks).toBe(90);expect(report.agents[0]!.hands).toBe(180);expect(report.agents[0]!.bbPer100).toBe(4450);
     expect(report.agents[0]!.ci95BbPer100).toEqual(clusterInterval(Array.from({length:90},(_,i)=>i*100)));
     expect(report.pairedComparisons[0]!.ci95).toEqual(clusterInterval(Array.from({length:90},(_,i)=>i*200)));expect(report.rankings).toBeNull();

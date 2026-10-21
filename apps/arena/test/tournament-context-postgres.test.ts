@@ -18,6 +18,7 @@ import {PostgresBudget} from "../src/accounting/PostgresBudget";
 import {replayStoredHand} from "../src/recording/replay";
 import {MASTER,SEED_KEY} from "./benchmark-helpers";
 import {contextConfig,selective,sitAndGoConfig} from "./sit-and-go-helpers";
+import {agentIdentity} from "@arena/ai";
 
 const available=await testDatabaseAvailable(),cleanup:(()=>Promise<unknown>)[]=[];
 afterEach(async()=>{for(const f of cleanup.splice(0).reverse())await f();});
@@ -75,7 +76,7 @@ describe.skipIf(!available)("tournament context in six-max sit-and-go play (disp
       boards.set(i+1,events.filter(e=>e.type==="StreetDealt").at(-1)?.type==="StreetDealt"?(events.filter(e=>e.type==="StreetDealt").at(-1) as Extract<HandEvent,{type:"StreetDealt"}>).board:[]);
     }
     const publicLines=new Map<number,Set<string>>();let last=0;
-    const secrets=[manifest.id,MASTER,SEED_KEY,...manifest.schedule.map(t=>t.commitment),...manifest.config.agents.flatMap(a=>[a.id,a.model.id])];
+    const secrets=[manifest.id,MASTER,SEED_KEY,...manifest.schedule.map(t=>t.commitment),...manifest.config.agents.flatMap(a=>[a.id,agentIdentity(a).modelId])];
     for(const q of seen) {
       const text=userText(q),lines=text.split("\n"),n=Number(/^HAND #(\d+) /.exec(lines[0]!)![1]);
       expect(lines[1]).toMatch(new RegExp(`^TOURNAMENT: sit-and-go hand #${n} \\|`));expect(n).toBeGreaterThanOrEqual(last);last=n;

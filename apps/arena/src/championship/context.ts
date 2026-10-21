@@ -5,8 +5,12 @@ import type { ExperimentManifest } from "../benchmark/plan";
 export const CONTEXT_PROMPT_VERSION = "six-max-tournament-v2";
 export const CONTEXT_SCHEMA = "tournament-context-v1" as const;
 /** Configuration validation requires every entrant to use the same prompt version. */
+/**
+ * Context-enabled sit-and-go: every LLM entrant is on the v2 prompt. Local policies always read the
+ * typed context, and configuration validation forbids mixing them with v1 LLM entrants.
+ */
 export const tournamentContextEnabled = (m: ExperimentManifest): boolean =>
-  m.config.championship?.format === "sit-and-go" && m.config.agents[0]?.promptVersion === CONTEXT_PROMPT_VERSION;
+  m.config.championship?.format === "sit-and-go" && m.config.agents.every(a => a.kind !== "llm" || a.promptVersion === CONTEXT_PROMPT_VERSION);
 
 const PHASES = { 6: "six-handed", 5: "five-handed", 4: "four-handed", 3: "three-handed", 2: "heads-up" } as const;
 const round2 = (n: number) => Math.round(n * 100) / 100;

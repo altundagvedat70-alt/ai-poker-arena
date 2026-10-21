@@ -18,6 +18,7 @@ import { buildTrialResult } from "../src/benchmark/result";
 import { HandRecorder } from "../src/recording/HandRecorder";
 import { Harness } from "./helpers";
 import { benchmarkConfig, MASTER, SEED_KEY } from "./benchmark-helpers";
+import { agentIdentity } from "@arena/ai";
 
 const available = await testDatabaseAvailable();
 const cleanup: (() => Promise<unknown>)[] = [];
@@ -58,7 +59,7 @@ describe.skipIf(!available)("benchmark experiments on disposable PostgreSQL", ()
       requests++;
       const text = JSON.stringify(r.body.messages);
       expect(text).not.toContain(MASTER); expect(text).not.toContain(SEED_KEY); expect(text).not.toContain(manifest.id);
-      for (const a of manifest.config.agents) expect(text).not.toContain(a.model.id);
+      for (const a of manifest.config.agents) expect(text).not.toContain(agentIdentity(a).modelId);
       return { kind:"legal",style:"passive" };
     } } });
     let results = await store.results(manifest.id);

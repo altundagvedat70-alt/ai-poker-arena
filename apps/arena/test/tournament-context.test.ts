@@ -14,6 +14,7 @@ import { tournamentProgress, type TournamentResult } from "../src/championship/t
 import { MASTER } from "./benchmark-helpers";
 import { headsUpConfig, elimination } from "./heads-up-helpers";
 import { contextConfig, sitAndGoConfig, syntheticRows } from "./sit-and-go-helpers";
+import { agentIdentity } from "@arena/ai";
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 const m = planExperiment(contextConfig(30), MASTER), v1 = planExperiment(sitAndGoConfig(30), MASTER);
@@ -193,7 +194,7 @@ describe("context-aware prompt and configuration", () => {
     expect(tournamentContextEnabled(m)).toBe(true);expect(tournamentContextEnabled(v1)).toBe(false);
     expect(m.id).not.toBe(v1.id);expect(m.design).toBe(v1.design);
     // The prompt version is part of the experiment identity, so seating, decks and hand IDs are committed separately.
-    expect(m.config.agents.every(a => a.promptVersion === "six-max-tournament-v2")).toBe(true);expect(v1.config.agents.every(a => a.promptVersion === "six-max-tournament-v1")).toBe(true);
+    expect(m.config.agents.every(a => agentIdentity(a).decisionVersion === "six-max-tournament-v2")).toBe(true);expect(v1.config.agents.every(a => agentIdentity(a).decisionVersion === "six-max-tournament-v1")).toBe(true);
     expect(m.schedule.every(t => t.handId.startsWith(m.id))).toBe(true);expect(m.schedule[0]!.commitment).not.toBe(v1.schedule[0]!.commitment);
     const c = contextConfig(), p1 = promptSpec("six-max-tournament");
     const mixed = { ...c, agents: c.agents.map((a, i) => i === 3 ? { ...a, promptVersion: p1.version, promptDigest: digest([p1.system, ACTION_JSON_SCHEMA]) } : a) };
