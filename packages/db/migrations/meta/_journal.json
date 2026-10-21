@@ -57,6 +57,13 @@
       "when": 1792700000000,
       "tag": "0007_championships",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1792800000000,
+      "tag": "0008_tournament_publication",
+      "breakpoints": true
     }
   ]
 }

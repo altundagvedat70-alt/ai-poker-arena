@@ -121,7 +121,8 @@ describe("six-max sit-and-go state (pure)", () => {
     expect(res).toMatchObject({ status: "invalid", winner: null, placements: null, diagnostic: null, certification: null, reasons: ["hand-limit-without-elimination"] });
   });
   it("keeps a decision-quality failure as a diagnostic, uncertified outcome with no official standings", () => {
-    const res = done(m, rows(m, unequal, (r, h) => { if (h === 1) { r.rated = false; r.reasons = ["timeout", "fallback"]; } }));
+    const res = done(m, rows(m, unequal, (r, h) => { if (h === 1) { r.rated = false; r.reasons = ["timeout", "fallback", "corrected"];
+      r.decisions = ["fallback_timeout", "fallback_invalid", "corrected"].map((source, i) => ({ agentId: r.participants[0]!.agentId, configHash: null, category: (["timeout", "fallback", "corrected"] as const)[i]!, source, latencyMs: 0, accountedNano: 0, reportedNano: null, estimatedNano: null })); } }));
     expect(res).toMatchObject({ status: "complete", certification: "uncertified", winner: null, placements: null, uncertifiedTrials: [1] });
     expect(res.diagnostic!.champion).toBe(m.schedule[0]!.seats[2]);
     const outcome = tournamentOutcome(m, [{ index: 0, status: "complete", result: res }]);
@@ -138,6 +139,9 @@ describe("six-max sit-and-go state (pure)", () => {
     };
     invalid(rows(m, unequal, (r, h) => { if (h === 1) { r.rated = false; r.reasons = ["replay-unverified"]; } }), "replay-unverified");
     invalid(rows(m, unequal, (r, h) => { if (h === 1) { r.rated = false; r.reasons = ["timeout", "provider-mismatch"]; } }), "provider-mismatch");
+    // A budget refusal or provider error is never the agent's play, even though its category is "fallback".
+    for (const source of ["fallback_budget", "fallback_error"]) invalid(rows(m, unequal, (r, h) => { if (h === 1) { r.rated = false; r.reasons = ["fallback"];
+      r.decisions = [{ agentId: r.participants[0]!.agentId, configHash: null, category: "fallback", source, latencyMs: 0, accountedNano: 0, reportedNano: null, estimatedNano: null }]; } }), "infrastructure-fallback");
     invalid(rows(m, unequal, (r, h) => { if (h === 2) r.positions!.buttonSeat = (r.positions!.buttonSeat + 2) % 6; }), "blind-schedule-mismatch");
     invalid(rows(m, unequal, (r, h) => { if (h === 3) r.bigBlind = 2; }), "blind-schedule-mismatch");
     invalid(rows(m, unequal, (r, h) => { if (h === 1) r.participants[0]!.startStack = 41; }), "stack-snapshot-mismatch");

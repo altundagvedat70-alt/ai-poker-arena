@@ -10,6 +10,12 @@ import { blindLevel, type MatchResult, type MatchState } from "./state";
  * conservation, humans, provider identity) means the outcome itself cannot be trusted.
  */
 const UNCERTIFIED_REASONS = new Set(["corrected", "timeout", "fallback"]);
+/**
+ * Fallbacks caused by the agent itself: too slow, or unusable output after retries. A budget refusal or a
+ * provider/transport error is infrastructure, never the competitor's play, so it invalidates the tournament
+ * (a budget failure must not decide who wins, even diagnostically).
+ */
+const AGENT_FALLBACKS = new Set(["fallback_timeout", "fallback_invalid"]);
 
 export interface Placement { agentId:string;place:number;shared:boolean;eliminatedInHand:number|null;startStack:number|null }
 export interface Elimination { hand:number;trial:number;agents:string[];startStacks:Record<string,number> }
@@ -51,6 +57,7 @@ export function tournamentProgress(manifest:ExperimentManifest,match:MatchPlan,r
     if(row?.status!=="complete" || r?.status!=="complete")return finish("invalid",["incomplete-or-interrupted-hand"]);
     const integrity=r.reasons.filter(x=>!UNCERTIFIED_REASONS.has(x));
     if(integrity.length || r.rated!==(r.reasons.length===0))return finish("invalid",["ineligible-hand",...integrity]);
+    if(r.decisions.some(d=>(d.category==="fallback"||d.category==="timeout") && !AGENT_FALLBACKS.has(d.source)))return finish("invalid",["ineligible-hand","infrastructure-fallback"]);
     if(!r.rated)uncertifiedTrials.push(index);
     if(r.participants.length!==alive.length || new Set(r.participants.map(p=>p.seat)).size!==alive.length || r.participants.some(p=>!alive.includes(p.seat)))return finish("invalid",["participant-mismatch"]);
     const p0=r.positions;
