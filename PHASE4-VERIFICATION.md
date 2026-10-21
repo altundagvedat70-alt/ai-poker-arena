@@ -84,9 +84,13 @@ No discrepancy was observed, so the adapter needed no change.
 
 ## Tournament completion evidence
 
+Deals follow the experiment ID, which pins the source fingerprint, so every commit deals different
+cards. The figures below were recorded by the full run at `6e73392`; runs at later commits show
+other deals with the same asserted invariants (the final run is reported in the conversation).
+
 | Scenario | Observed result |
 | --- | --- |
-| Certified tournament (final run) | 31 hands; eliminations at hands 23, 25, 28, 29, 31; places 1–6; one champion; 130 requests; 13,000,000 nanodollars ($0.013 simulated); 0 held, 0 recovered, 0 unattributed, 0 missing audits; per-agent cost sums to the charge |
+| Certified tournament | 31 hands; eliminations at hands 23, 25, 28, 29, 31; places 1–6; one champion; 130 requests; 13,000,000 nanodollars ($0.013 simulated); 0 held, 0 recovered, 0 unattributed, 0 missing audits; per-agent cost sums to the charge |
 | Durable state | Match and championship hashes verify; every unplayed slot `not-played:eliminated`; rewrite/delete rejected |
 | Every hand | Survivors only, exact stack carry, scheduled level, replay identical and seed-verified, one AI session per entrant per hand, no top-ups, no humans, six-seat tables, all decisions rated |
 | Agent isolation | Every prompt is the tournament prompt; none contains the experiment ID, master seed, seed key or any model ID; predispatch hidden-card check reused |
