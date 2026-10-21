@@ -3,7 +3,12 @@ import type { RecordedRequest } from "@arena/mock-openrouter";
 import { digest, ExperimentConfigSchema, type ExperimentConfig } from "../src/benchmark/plan";
 import { benchmarkConfig } from "./benchmark-helpers";
 
-export const tournamentLevels = [{ afterHands: 0, smallBlind: 1, bigBlind: 2 }, { afterHands: 3, smallBlind: 2, bigBlind: 4 }, { afterHands: 6, smallBlind: 4, bigBlind: 8 }, { afterHands: 10, smallBlind: 8, bigBlind: 16 }];
+/**
+ * Decks depend on the experiment ID, which pins the source fingerprint, so every commit reshuffles them.
+ * The last level puts the small blind at three starting stacks: from hand 21 every hand forces all-ins,
+ * so a fixture tournament ends well inside its cap whatever the cards.
+ */
+export const tournamentLevels = [{ afterHands: 0, smallBlind: 1, bigBlind: 2 }, { afterHands: 3, smallBlind: 2, bigBlind: 4 }, { afterHands: 6, smallBlind: 4, bigBlind: 8 }, { afterHands: 10, smallBlind: 8, bigBlind: 16 }, { afterHands: 20, smallBlind: 60, bigBlind: 120 }];
 export function sitAndGoConfig(blocks = 80, overrides: Partial<ExperimentConfig> = {}, levels = tournamentLevels): ExperimentConfig {
   const base = benchmarkConfig(), prompt = promptSpec("six-max-tournament");
   return ExperimentConfigSchema.parse({ ...base, name: "Six-max sit-and-go fixture", blocks,
