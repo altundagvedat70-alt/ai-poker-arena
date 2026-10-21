@@ -99,6 +99,8 @@ export class RunStatusReporter {
   private lastDecision: RunStatusSnapshot["lastDecision"] = null;
   private readonly byModel = new Map<string, ModelRunStats & { latencyTotal: number }>();
   private handEvents: HandEvent[] = [];
+  /** Snapshot actual participants at deal time; humans never inherit an AI's winnings. */
+  private handOwners = new Map<number, string>();
   private stats(model: string): ModelRunStats & { latencyTotal: number } {
     let s = this.byModel.get(model);
     if (!s) {
@@ -119,6 +121,9 @@ export class RunStatusReporter {
     const b = o.budget.snapshot();
     this.baseline = { spentUsd: b.spentUsd, reportedUsd: b.reportedUsd, requests: b.requests, refused: b.refused };
     this.unsubscribe = o.actor.subscribe({
+      handStarted: () => {
+        this.handOwners = new Map(o.actor.projectionSource().seats.filter(s => s.dealtIn).map(s => [s.seat, s.occupant?.kind === "ai" ? s.occupant.modelId : s.occupant?.kind === "human" ? `human:${s.occupant.userId}` : "unknown"]));
+      },
       event: (env) => {
         const e = env.event;
         // Public events of the hand in progress, for the per-model play statistics at its end.
@@ -130,7 +135,7 @@ export class RunStatusReporter {
             at: new Date(env.at).toISOString(),
             handNo: this.currentHand?.handNo ?? 0,
             seat: e.seat,
-            model: o.modelAt(e.seat),
+            model: this.handOwners.get(e.seat) ?? "unknown",
             action: e.action,
             chipsAdded: e.chipsAdded,
             allIn: e.allIn,
@@ -140,13 +145,13 @@ export class RunStatusReporter {
           this.handEvents.push(e);
           const winners = new Set(e.winners.map((w) => w.seat));
           for (const n of e.net) {
-            const st = this.stats(o.modelAt(n.seat));
+            const st = this.stats(this.handOwners.get(n.seat) ?? "unknown");
             st.netChips += n.amount;
             st.hands++;
             if (winners.has(n.seat)) st.wins++;
           }
           for (const f of participantFlags(this.handEvents)) {
-            const st = this.stats(o.modelAt(f.seat));
+            const st = this.stats(this.handOwners.get(f.seat) ?? "unknown");
             if (f.vpip) st.vpip++;
             if (f.pfr) st.pfr++;
             if (f.wentToShowdown) st.showdowns++;

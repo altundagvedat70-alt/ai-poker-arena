@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { AgentTelemetry, BudgetManager, type AgentDecision, type DecisionBudget, type ModelConfig, type ResolvedLineup } from "@arena/ai";
+import { AgentTelemetry, BudgetManager, pokerAgentConfigHash, type AgentDecision, type DecisionBudget, type ModelConfig, type ResolvedLineup } from "@arena/ai";
 import { startMockOpenRouter, type MockOpenRouter } from "@arena/mock-openrouter";
 import { projectForAgent, projectForSpectator, visibleTo } from "@arena/projector";
 import type { DecisionInsight, DecisionSummary, EventEnvelope, HandResult, RosterEntry, RunInfo, RunMode, RunPhase, SpectatorView } from "@arena/protocol";
@@ -98,6 +98,7 @@ export class ArenaSession {
   readonly info: InformationCheck;
   private readonly telemetry = new AgentTelemetry();
   private readonly budget: DecisionBudget;
+  private readonly agentConfigurations = new Map<string, { modelId: string; hash: string }>();
   private infrastructureFailed = false;
   private readonly manager: AgentManager;
   private readonly status: RunStatusReporter;
@@ -149,6 +150,7 @@ export class ArenaSession {
       this.info,
     );
     const agents = buildRoster({ seats: lineup.seats, client, budget: this.budget, telemetry: this.telemetry, timeoutMs: lineup.decisionTimeoutMs, dataCollection: "deny", ...(o.mode === "live" ? { beforeDispatch: () => this.assertPaidReady(), onInfrastructureFailure: () => this.failInfrastructure() } : {}) });
+    for (const [id, agent] of agents.agents) this.agentConfigurations.set(id, { modelId: agent.model.id, hash: pokerAgentConfigHash(agent.model, lineup.decisionTimeoutMs) });
     const modelAt = (seat: number) => agents.occupants[seat]?.modelId ?? `seat ${seat}`;
 
     this.status = new RunStatusReporter({
@@ -235,6 +237,11 @@ export class ArenaSession {
         this.failInfrastructure();
       },
       lease ? (tx) => lease.guard(tx) : undefined,
+      r => {
+        if (r.occupant.kind !== "ai") return null;
+        const config = this.agentConfigurations.get(r.occupant.agentId);
+        return config?.modelId === r.occupant.modelId ? config.hash : null;
+      },
     );
     await recorder.registerTable(this.actor.config, lease?.key, true);
     this.actor.subscribe(recorder);

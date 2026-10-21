@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, lt } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, lt, sql } from "drizzle-orm";
 import { schema, type ArenaDb } from "@arena/db";
 import { HandDetailSchema, HandSummarySchema, PublicEventSchema, type HandDetail, type HandSummary, type PublicEvent } from "@arena/protocol";
 
@@ -14,7 +14,7 @@ const { aiDecisions, handEvents, handParticipants, hands, seatSessions } = schem
  */
 
 export async function listHands(db: ArenaDb, opts: { limit: number; before?: Date; runId?: string }): Promise<HandSummary[]> {
-  const conditions = [eq(hands.status, "complete")];
+  const conditions = [eq(hands.status, "complete"), sql`NOT EXISTS (SELECT 1 FROM benchmark_trials b WHERE b.table_id=${hands.tableId})`];
   if (opts.before) conditions.push(lt(hands.startedAt, opts.before));
   if (opts.runId) conditions.push(eq(hands.tableId, opts.runId));
   const rows = await db
@@ -30,7 +30,7 @@ export async function handDetail(db: ArenaDb, handId: string): Promise<HandDetai
   const rows = await db
     .select({ id: hands.id, tableId: hands.tableId, handNo: hands.handNo, startedAt: hands.startedAt, endedAt: hands.endedAt, board: hands.board, totalPot: hands.totalPot })
     .from(hands)
-    .where(and(eq(hands.id, handId), eq(hands.status, "complete")));
+    .where(and(eq(hands.id, handId), eq(hands.status, "complete"), sql`NOT EXISTS (SELECT 1 FROM benchmark_trials b WHERE b.table_id=${hands.tableId})`));
   if (rows.length === 0) return null;
   const [hand] = await summaries(db, rows);
   const events = (

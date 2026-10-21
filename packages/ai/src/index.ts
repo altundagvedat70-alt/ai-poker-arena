@@ -7,3 +7,4 @@ export * from "./prompt";
 export * from "./registry";
 export * from "./telemetry";
 export * from "./validator";
+export * from "./experiment-config";

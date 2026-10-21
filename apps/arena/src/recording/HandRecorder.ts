@@ -27,6 +27,8 @@ export class HandRecorder implements TableListener {
   private expectedParticipants = 0;
   private readonly expectedEvents = new Set<string>();
   private readonly expectedDecisions = new Set<string>();
+  private readonly sessionConfigs = new Map<string, string | null>();
+  private readonly handConfigs = new Map<string, string | null>();
 
   constructor(
     private readonly db: ArenaDb,
@@ -36,6 +38,8 @@ export class HandRecorder implements TableListener {
      * this server no longer owns the table, so a deposed server cannot write.
      */
     private readonly guard?: (tx: Tx) => Promise<void>,
+    /** Frozen, actual occupant configuration. Absent on legacy/unconfigured recordings. */
+    private readonly configurationFor?: (r: SeatSessionRecord) => string | null,
   ) {}
 
   /** Register the table row (with its ownership key). Await before the table starts. */
@@ -110,6 +114,8 @@ export class HandRecorder implements TableListener {
   }
 
   sessionOpened(r: SeatSessionRecord): void {
+    const config = this.configurationFor?.(r) ?? null;
+    this.sessionConfigs.set(r.sessionId, config);
     this.enqueue(() => this.write(async (tx) => {
       await tx.insert(seatSessions).values({
         id: r.sessionId,
@@ -119,6 +125,7 @@ export class HandRecorder implements TableListener {
         userId: r.occupant.kind === "human" ? r.occupant.userId : null,
         agentId: r.occupant.kind === "ai" ? r.occupant.agentId : null,
         modelId: r.occupant.kind === "ai" ? r.occupant.modelId : null,
+        agentConfigHash: config,
         displayLabel: r.occupant.kind === "ai" ? r.occupant.label : r.occupant.displayName,
         startedAt: new Date(r.startedAt),
         buyInTotal: r.buyInTotal,
@@ -147,6 +154,7 @@ export class HandRecorder implements TableListener {
   }
 
   handStarted(r: HandStartRecord): void {
+    for (const p of r.participants) this.handConfigs.set(`${r.handId}:${p.seat}`, this.sessionConfigs.get(p.sessionId) ?? null);
     this.expectedParticipants += r.participants.length;
     this.enqueue(() => this.write(async (tx) => {
       {
@@ -169,6 +177,7 @@ export class HandRecorder implements TableListener {
             handId: r.handId,
             seatNo: p.seat,
             seatSessionId: p.sessionId,
+            agentConfigHash: this.sessionConfigs.get(p.sessionId) ?? null,
             startStack: p.startStack,
             holeCards: p.holeCards,
           })),
@@ -219,6 +228,7 @@ export class HandRecorder implements TableListener {
         seatNo: r.seat,
         modelId: r.modelId,
         agentId: r.agentId,
+        agentConfigHash: this.handConfigs.get(`${r.handId}:${r.seat}`) ?? null,
         turnId: r.turnId,
         street: r.street,
         stateVersion: r.stateVersion,

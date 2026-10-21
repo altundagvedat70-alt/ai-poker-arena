@@ -110,6 +110,7 @@ export const seatSessions = pgTable(
     userId: text("user_id"),
     agentId: text("agent_id"),
     modelId: text("model_id"),
+    agentConfigHash: text("agent_config_hash"),
     displayLabel: text("display_label").notNull(),
     startedAt: timestamp("started_at", { withTimezone: true }).notNull(),
     endedAt: timestamp("ended_at", { withTimezone: true }),
@@ -165,6 +166,7 @@ export const handParticipants = pgTable(
     seatSessionId: text("seat_session_id")
       .notNull()
       .references(() => seatSessions.id),
+    agentConfigHash: text("agent_config_hash"),
     startStack: chips("start_stack").notNull(),
     endStack: chips("end_stack"),
     net: chips("net"),
@@ -213,6 +215,7 @@ export const aiDecisions = pgTable(
     /** The model requested for the seat (servedModel says who answered). */
     modelId: text("model_id"),
     agentId: text("agent_id"),
+    agentConfigHash: text("agent_config_hash"),
     turnId: text("turn_id"),
     street: text("street").notNull(),
     stateVersion: integer("state_version").notNull(),
@@ -301,6 +304,12 @@ export const lineupSettings = pgTable("lineup_settings", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
 });
 
+/** Immutable benchmark manifests; authorizations are bound to one experiment. */
+export const benchmarkExperiments = pgTable("benchmark_experiments", {
+  id: text("id").primaryKey(), manifest: jsonb("manifest").notNull(), manifestHash: text("manifest_hash").notNull(),
+  encryptedMaster: jsonb("encrypted_master").notNull(), createdAt: createdAt(),
+}, t => [uniqueIndex("benchmark_authorization_idx").on(sql`(${t.manifest}->'config'->'budget'->>'authorizationId')`)]);
+
 /** Global paid-inference account. Provisioned only by explicit no-clobber ledger import. */
 export const budgetAccounts = pgTable("budget_accounts", {
   id: text("id").primaryKey(),
@@ -318,6 +327,7 @@ export const budgetAccounts = pgTable("budget_accounts", {
 export const budgetSessions = pgTable("budget_sessions", {
   id: text("id").primaryKey(),
   accountId: text("account_id").notNull().references(() => budgetAccounts.id),
+  experimentId: text("experiment_id").references(() => benchmarkExperiments.id),
   capNano: chips("cap_nano").notNull(),
   perDecisionNano: chips("per_decision_nano").notNull(),
   ownerKey: text("owner_key").notNull(),
@@ -340,3 +350,11 @@ export const budgetRequests = pgTable("budget_requests", {
   createdAt: createdAt(),
   settledAt: timestamp("settled_at", { withTimezone: true }),
 }, t => [primaryKey({ columns: [t.accountId, t.requestKey] }), index("budget_requests_session_idx").on(t.sessionId)]);
+
+export const benchmarkTrials = pgTable("benchmark_trials", {
+  experimentId: text("experiment_id").notNull().references(() => benchmarkExperiments.id),
+  trialIndex: integer("trial_index").notNull(), blockNo: integer("block_no").notNull(), tableId: text("table_id").notNull().unique(),
+  status: text("status").notNull().default("pending"), ownerId: text("owner_id"), epoch: integer("epoch"),
+  budgetSessionId: text("budget_session_id").unique().references(() => budgetSessions.id),
+  result: jsonb("result"), resultHash: text("result_hash"),
+}, t => [primaryKey({ columns: [t.experimentId, t.trialIndex] }), index("benchmark_trials_block_idx").on(t.experimentId, t.blockNo, t.status)]);

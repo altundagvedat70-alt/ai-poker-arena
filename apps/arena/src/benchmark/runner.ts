@@ -1,0 +1,125 @@
+import type { ArenaDb } from "@arena/db";
+import { AgentTelemetry, PokerAgent, OpenRouterClient } from "@arena/ai";
+import { startMockOpenRouter, type MockOptions } from "@arena/mock-openrouter";
+import { seedCommitment } from "@arena/engine-adapter";
+import { AgentManager } from "../agents/AgentManager";
+import { PostgresBudget } from "../accounting/PostgresBudget";
+import { HandRecorder } from "../recording/HandRecorder";
+import { recoverAfterRestart } from "../recording/recovery";
+import { TableLease } from "../server/ownership";
+import { TableActor } from "../table/TableActor";
+import { RealScheduler } from "../table/scheduler";
+import { DEFAULT_TABLE_CONFIG } from "../table/types";
+import { InformationCheck } from "../runs/shared";
+import { blockSeed, digest, type ExperimentManifest, type TrialPlan } from "./plan";
+import { buildTrialResult } from "./result";
+import { ExperimentStore } from "./store";
+import { assertExperimentVersions } from "./versions";
+
+export interface BenchmarkRunOptions {
+  seedKey: string;
+  /** Bounded stepping is resumable; a started trial is never automatically replayed. */
+  maxTrials?: number;
+  signal?: AbortSignal;
+  /** Local mock failure injection only. No URL, API key, or live-provider option exists. */
+  mock?: Pick<MockOptions, "behavior" | "costPerRequest" | "seed">;
+}
+
+/** Headless coordinator. No actor, mutation controls, seeds or DB handle are exposed to agents. */
+export async function runExperiment(db: ArenaDb, id: string, options: BenchmarkRunOptions): Promise<void> {
+  const store = new ExperimentStore(db), { manifest, master } = await store.unlock(id, options.seedKey);
+  assertExperimentVersions(manifest.config.versions);
+  if (options.maxTrials !== undefined && (!Number.isInteger(options.maxTrials) || options.maxTrials < 0)) throw new Error("Invalid trial limit");
+  const lease = new TableLease(db, `benchmark:${id}`);
+  let stopped = options.signal?.aborted ?? false;
+  const stop = () => { stopped = true; };
+  options.signal?.addEventListener("abort", stop);
+  try {
+    await lease.start({ onAcquired: async () => {
+      await PostgresBudget.reconcileOrphans(db, lease);
+      await recoverAfterRestart(db, "benchmark interrupted", { ownerKey: lease.key, includeUnkeyed: false, guard: tx => lease.guard(tx) });
+      await store.recover(id, lease);
+    }, onLost: stop });
+    if (!lease.isOwner) throw new Error("Experiment is already owned by another coordinator");
+    for (let n = 0; !stopped && n < (options.maxTrials ?? Infinity); n++) {
+      const trial = await store.claim(id, lease); if (!trial) break;
+      try { await runTrial(db, manifest, trial, blockSeed(master, trial.block, manifest.id), lease, options, () => stopped); }
+      catch {
+        // Keep the exception private: it could include database cards/seed parameters.
+        throw new Error("Benchmark stopped; interrupted trial will be invalidated on fenced recovery");
+      }
+    }
+  } finally { options.signal?.removeEventListener("abort", stop); await lease.release(); }
+}
+
+async function runTrial(db: ArenaDb, manifest: ExperimentManifest, trial: TrialPlan, seed: string, lease: TableLease, options: BenchmarkRunOptions, stopped: () => boolean): Promise<void> {
+  const c = manifest.config;
+  if (seedCommitment(seed, trial.handId) !== trial.commitment) throw new Error("Seed does not match immutable plan");
+  const budget = await PostgresBudget.open(db, lease, c.budget.capNano / 1e9, c.budget.perDecisionNano / 1e9, c.budget.accountId, manifest.id);
+  let actor: TableActor | undefined, manager: AgentManager | undefined, recorder: HandRecorder | undefined;
+  let mock: Awaited<ReturnType<typeof startMockOpenRouter>> | undefined;
+  let failed = false, ended = false;
+  let wake!: () => void;
+  const done = new Promise<void>(resolve => { wake = resolve; });
+  const fail = () => { failed = true; actor?.stop(); manager?.stop(); wake(); };
+  const abort = () => fail(); options.signal?.addEventListener("abort", abort);
+  // Poll the same conservative lease/stopping state even if inference never returns.
+  const monitor = setInterval(() => { if (stopped() || !lease.isOwner) fail(); }, 50);
+  try {
+    await new ExperimentStore(db).bindBudget(manifest.id, trial.index, budget.sessionId, lease);
+    mock = await startMockOpenRouter({ apiKey: "benchmark-local-mock", costPerRequest: 0.0001, seed: trial.index + 1, ...options.mock });
+    const scheduler = new RealScheduler(); let seq = 0;
+    actor = new TableActor({ ...DEFAULT_TABLE_CONFIG, tableId: trial.tableId, name: "Private benchmark", smallBlind: c.rules.smallBlind, bigBlind: c.rules.bigBlind,
+      buyIn: c.rules.stack, agentTimeoutMs: c.rules.timeoutMs, agentGraceMs: c.rules.graceMs, interHandMs: 60000, holeCamAllowed: false, aiAutoRebuy: false },
+    { scheduler, seeds: () => seed, ids: () => seq++ < 6 ? `${trial.tableId}/session/${seq-1}` : trial.handId });
+    const localActor = actor;
+    const configs = trial.seats.map(id => c.agents.find(a => a.id === id)!);
+    recorder = new HandRecorder(db, fail, tx => lease.guard(tx), r => {
+      const a = configs[r.seat];
+      return r.occupant.kind === "ai" && r.occupant.agentId === a?.id && r.occupant.modelId === a.model.id ? digest(a) : null;
+    });
+    await recorder.registerTable(actor.config, lease.key, true);
+    actor.subscribe(recorder);
+    actor.subscribe({ handEnded: () => { ended = true; queueMicrotask(() => { localActor.stop(); wake(); }); }, engineFault: fail, integrityViolation: fail });
+    const info = new InformationCheck(actor), telemetry = new AgentTelemetry();
+    let audits: Promise<void> = Promise.resolve();
+    telemetry.onRecord(r => {
+      // Decision-local legacy flags are not certification of a paired experiment.
+      r.rated = false;
+      recorder!.aiDecision(r); audits = audits.then(() => budget.recordDecision(r)).catch(() => fail());
+    });
+    const client = new class extends OpenRouterClient {
+      override chat(...args: Parameters<OpenRouterClient["chat"]>): ReturnType<OpenRouterClient["chat"]> {
+        info.prompt(args[0].messages);
+        if (info.leaks.length) { fail(); return Promise.reject(new Error("Information isolation failed before inference")); }
+        return super.chat(...args);
+      }
+    }({ apiKey: "benchmark-local-mock", baseUrl: mock.url });
+    const ready = async () => {
+      if (failed || stopped()) throw new Error("Experiment infrastructure unavailable");
+      await audits; await recorder!.assertHealthy(); await lease.assertOwner();
+      if (failed || stopped()) throw new Error("Experiment infrastructure unavailable");
+      if (info.leaks.length) { fail(); throw new Error("Information isolation failed"); }
+    };
+    const agents = new Map(configs.map(a => [a.id, new PokerAgent(a.id, a.model, { client, budget, telemetry, timeoutMs: c.rules.timeoutMs, dataCollection: "deny", beforeDispatch: ready, onInfrastructureFailure: fail })]));
+    configs.forEach((a, seat) => actor!.setSeatPolicy(seat, { refill: { kind: "ai", agentId: a.id, modelId: a.model.id, label: "Private benchmark agent" }, claimable: false }));
+    manager = new AgentManager({ actor, scheduler, agentFor: occupant => {
+      const a = agents.get(occupant.agentId); if (!a || a.model.id !== occupant.modelId) throw new Error("Unplanned participant"); return a;
+    }, minThinkDisplayMs: 0 });
+    manager.start(); await ready(); actor.start(); await done;
+    manager.stop(); actor.stop(); await manager.idle();
+    await audits; await recorder.assertHealthy(); await lease.assertOwner();
+    if (failed || stopped() || !ended || info.leaks.length) throw new Error("Experiment recording incomplete");
+    await budget.close();
+    await recorder.complete(1);
+    const result = await buildTrialResult(db, manifest, trial);
+    await new ExperimentStore(db).finish(manifest.id, trial.index, result, lease);
+  } finally {
+    clearInterval(monitor); options.signal?.removeEventListener("abort", abort);
+    manager?.stop(); actor?.stop(); await manager?.idle();
+    await recorder?.flush();
+    // close() conservatively settles every uncertain hold, without requiring an active owner.
+    await budget.close().catch(() => undefined);
+    await mock?.close();
+  }
+}

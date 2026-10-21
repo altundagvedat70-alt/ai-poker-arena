@@ -32,7 +32,7 @@ export async function listReviewRuns(db: ArenaDb, opts: { limit: number; exclude
       endedAt: sql<Date>`max(coalesce(${hands.endedAt}, ${hands.startedAt}))`,
     })
     .from(hands)
-    .where(and(eq(hands.status, "complete"), inArray(hands.tableId, db.select({ id: arenaTables.id }).from(arenaTables).where(inArray(arenaTables.recordingStatus, ["valid", "legacy"])))))
+    .where(and(eq(hands.status, "complete"), sql`NOT EXISTS (SELECT 1 FROM benchmark_trials b WHERE b.table_id=${hands.tableId})`, inArray(hands.tableId, db.select({ id: arenaTables.id }).from(arenaTables).where(inArray(arenaTables.recordingStatus, ["valid", "legacy"])))))
     .groupBy(hands.tableId)
     .orderBy(desc(sql`min(${hands.startedAt})`))
     .limit(Math.min(Math.max(1, opts.limit), 100) + 1);
@@ -73,6 +73,7 @@ export async function listReviewRuns(db: ArenaDb, opts: { limit: number; exclude
 }
 
 export async function reviewRun(db: ArenaDb, runId: string): Promise<ReviewRun | null> {
+  if ((await db.execute(sql`SELECT 1 FROM benchmark_trials WHERE table_id=${runId}`)).rows.length) return null;
   const [table] = await db.select({ status: arenaTables.recordingStatus }).from(arenaTables).where(eq(arenaTables.id, runId));
   if (!table || !["valid", "legacy"].includes(table.status)) return null;
   const handRows = await db
@@ -98,6 +99,8 @@ export async function reviewRun(db: ArenaDb, runId: string): Promise<ReviewRun |
       wonShowdown: handParticipants.wonAtShowdown,
       label: seatSessions.displayLabel,
       modelId: seatSessions.modelId,
+      configHash: handParticipants.agentConfigHash,
+      sessionId: seatSessions.id,
     })
     .from(handParticipants)
     .innerJoin(seatSessions, eq(seatSessions.id, handParticipants.seatSessionId))
@@ -176,8 +179,8 @@ export async function reviewRun(db: ArenaDb, runId: string): Promise<ReviewRun |
 
   // Per player (a model, or the human by name), across every seat it played.
   const stats = new Map<string, ReviewPlayerStats & { latencies: number[] }>();
-  const statFor = (label: string, modelId: string | null) => {
-    const key = modelId ?? `human:${label}`;
+  const statFor = (label: string, modelId: string | null, identity: string) => {
+    const key = identity;
     let s = stats.get(key);
     if (!s) {
       s = {
@@ -204,7 +207,7 @@ export async function reviewRun(db: ArenaDb, runId: string): Promise<ReviewRun |
     return s;
   };
   for (const p of participants) {
-    const s = statFor(p.label, p.modelId);
+    const s = statFor(p.label, p.modelId, p.modelId ? `${p.modelId}${p.configHash ? `:${p.configHash}` : ""}` : `human:${p.sessionId}`);
     if (!s.seats.includes(p.seat)) s.seats.push(p.seat);
     s.hands++;
     s.vpip += p.vpip ? 1 : 0;
@@ -218,14 +221,15 @@ export async function reviewRun(db: ArenaDb, runId: string): Promise<ReviewRun |
     for (const a of h.actions) {
       const seat = h.seats.find((x) => x.seat === a.seat);
       if (!seat) continue;
-      const s = statFor(seat.label, seat.modelId);
+      const p = participants.find(p => p.handId === h.handId && p.seat === a.seat)!;
+      const s = statFor(seat.label, seat.modelId, p.modelId ? `${p.modelId}${p.configHash ? `:${p.configHash}` : ""}` : `human:${p.sessionId}`);
       if (a.action in s.actions) s.actions[a.action as keyof ReviewPlayerStats["actions"]]++;
     }
   }
   for (const d of decisions) {
     const p = participants.find((x) => x.handId === d.handId && x.seat === d.seat);
     if (!p) continue;
-    const s = statFor(p.label, p.modelId);
+    const s = statFor(p.label, p.modelId, p.modelId ? `${p.modelId}${p.configHash ? `:${p.configHash}` : ""}` : `human:${p.sessionId}`);
     s.decisions++;
     if (d.source.startsWith("fallback")) s.fallbacks++;
     if (d.source === "model" || d.source === "corrected") s.latencies.push(d.latencyMs ?? 0);

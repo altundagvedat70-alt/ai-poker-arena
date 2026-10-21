@@ -40,15 +40,20 @@ export class PostgresBudget implements DecisionBudget {
     return db.transaction(tx => PostgresBudget.readSnapshot(tx, accountId));
   }
 
-  static async open(db: ArenaDb, lease: TableLease, capUsd: number, perDecisionUsd: number, accountId = BUDGET_ACCOUNT): Promise<PostgresBudget> {
+  static async open(db: ArenaDb, lease: TableLease, capUsd: number, perDecisionUsd: number, accountId = BUDGET_ACCOUNT, experimentId?: string): Promise<PostgresBudget> {
     await lease.assertOwner();
     const id = randomUUID();
     await db.transaction(async tx => {
       await lease.guard(tx);
       const { rows } = await tx.execute(sql`SELECT id FROM budget_accounts WHERE id=${accountId} FOR UPDATE`);
       if (!rows.length) throw new Error("Budget account is not initialized; explicitly import the existing ledger first");
-      await tx.execute(sql`INSERT INTO budget_sessions(id,account_id,cap_nano,per_decision_nano,owner_key,owner_id,epoch)
-        VALUES(${id},${accountId},${nano(capUsd)},${nano(perDecisionUsd)},${lease.key},${lease.ownerId},${lease.state.epoch})`);
+      if (experimentId) {
+        const manifest = await tx.execute<{ manifest: { config: { budget: { accountId: string; capNano: number; perDecisionNano: number } } } }>(sql`SELECT manifest FROM benchmark_experiments WHERE id=${experimentId}`);
+        const auth = manifest.rows[0]?.manifest.config.budget;
+        if (!auth || auth.accountId !== accountId || nano(capUsd) > auth.capNano || nano(perDecisionUsd) > auth.perDecisionNano || lease.key !== `benchmark:${experimentId}`) throw new Error("Experiment budget authorization mismatch");
+      }
+      await tx.execute(sql`INSERT INTO budget_sessions(id,account_id,cap_nano,per_decision_nano,owner_key,owner_id,epoch,experiment_id)
+        VALUES(${id},${accountId},${nano(capUsd)},${nano(perDecisionUsd)},${lease.key},${lease.ownerId},${lease.state.epoch},${experimentId ?? null})`);
     });
     const budget = new PostgresBudget(db, id, lease, accountId); await budget.refresh(); return budget;
   }
@@ -69,6 +74,10 @@ export class PostgresBudget implements DecisionBudget {
     if (sessionId) {
       const s = await tx.execute<{ remaining: string }>(sql`SELECT cap_nano-coalesce((SELECT sum(coalesce(settled_nano,reserved_nano)) FROM budget_requests WHERE session_id=s.id),0) AS remaining FROM budget_sessions s WHERE id=${sessionId}`);
       if (!s.rows[0]) throw new Error("Budget session missing"); remaining = Math.min(remaining, Number(s.rows[0].remaining));
+      const experiment = await tx.execute<{ remaining: string }>(sql`SELECT (e.manifest->'config'->'budget'->>'capNano')::bigint -
+        coalesce((SELECT sum(coalesce(r.settled_nano,r.reserved_nano)) FROM budget_requests r JOIN budget_sessions b ON b.id=r.session_id WHERE b.experiment_id=e.id),0) AS remaining
+        FROM budget_sessions s JOIN benchmark_experiments e ON e.id=s.experiment_id WHERE s.id=${sessionId}`);
+      if (experiment.rows[0]) remaining = Math.min(remaining, Number(experiment.rows[0].remaining));
     }
     return { totalUsd: usd(a.total_nano), spentUsd: usd(a.spent_nano), reportedUsd: usd(a.reported_nano), unreportedUsd: usd(a.unreported_nano), reservedTotalUsd: usd(a.reserved_total_nano), overrunUsd: usd(a.overrun_nano), heldUsd: usd(a.held), remainingUsd: usd(remaining), requests: Number(a.requests), refused: Number(a.refused) };
   }

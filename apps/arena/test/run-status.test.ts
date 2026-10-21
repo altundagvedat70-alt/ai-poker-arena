@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { AgentTelemetry, BudgetManager, ModelRegistry, OpenRouterClient } from "@arena/ai";
 import { startMockOpenRouter } from "@arena/mock-openrouter";
 import models from "../../../config/models.json";
+import { Harness, human } from "./helpers";
 import { AgentManager, DEFAULT_TABLE_CONFIG, RealScheduler, RunStatusReporter, TableActor, buildRoster, formatRunStatus, type RunStatusSnapshot } from "../src";
 
 /*
@@ -19,6 +20,24 @@ afterEach(async () => {
 });
 
 describe("RunStatusReporter", () => {
+  it("attributes takeover hands to their actual human participant instead of the original AI", () => {
+    const h = new Harness({tableId:"attribution"}).withAis([0,1,2,3,4,5]);
+    h.actor.setSeatPolicy(0,{claimable:true});
+    const reporter = new RunStatusReporter({runId:"attribution",mode:"mock",handsRequested:3,sessionCapUsd:null,actor:h.actor,telemetry:new AgentTelemetry(),budget:new BudgetManager({totalUsd:5,maxPerDecisionUsd:.02}),modelAt:seat=>`vendor/model-${seat}`,write(){}});
+    h.actor.start();
+    expect(h.actor.requestSeat(0,human("ada"))).toEqual({ok:true});
+    h.playHands(3); h.actor.stop();
+    const result=reporter.finish("completed","test");
+    expect(result.decisions.byModel["vendor/model-0"]!.hands).toBe(1);
+    expect(result.decisions.byModel["human:user-ada"]!.hands).toBe(2);
+    expect(Object.values(result.decisions.byModel).reduce((n,s)=>n+s.netChips,0)).toBe(0);
+  });
+
+  it("prevents human takeover when a benchmark seat is not claimable", () => {
+    const h=new Harness().withAis([0,1,2,3,4,5]);h.actor.start();
+    expect(h.actor.requestSeat(0,human("ada"))).toMatchObject({ok:false});
+    h.actor.stop();
+  });
   it("tracks hands, decisions, fallbacks, chips and costs, and never carries cards, prompts or keys", async () => {
     const mock = await startMockOpenRouter({ apiKey: KEY, costPerRequest: 0.0001, seed: 5 });
     mock.setBehavior((r) => (r.model === SLOW ? { kind: "slow", delayMs: 2_000 } : { kind: "legal" }));

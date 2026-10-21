@@ -17,7 +17,8 @@
     "test:e2e": "playwright test",
     "owner:hash": "tsx apps/arena/src/cli/owner-hash.ts",
     "test:deploy": "playwright test -c playwright.deploy.config.ts",
-    "budget:import": "tsx apps/arena/src/cli/budget-import.ts"
+    "budget:import": "tsx apps/arena/src/cli/budget-import.ts",
+    "benchmark": "tsx apps/arena/src/cli/benchmark.ts"
   },
   "engines": {
     "node": ">=22"
