@@ -8,8 +8,19 @@ import {runChampionship,championshipReport} from "../championship/director";
 
 async function main() {
   const [command,id,count]=process.argv.slice(2);
+  if(command==="example" && id==="sit-and-go") {
+    const prompt=promptSpec("six-max-tournament");
+    const registry=ModelRegistry.fromJson(JSON.parse(readFileSync(resolve(import.meta.dirname,"../../../../config/models.json"),"utf8")));
+    console.log(JSON.stringify({name:"Local six-max sit-and-go",agents:registry.defaultSeats().map((model,i)=>({id:`agent-${i}`,kind:"llm",model,promptVersion:prompt.version,promptDigest:digest([prompt.system,ACTION_JSON_SCHEMA])})),
+      // A six-max tournament makes about a thousand decisions; size the cap so one cannot run out mid-tournament.
+      versions:currentVersions(),rules:{variant:"6-max-nlhe",smallBlind:25,bigBlind:50,stack:1500,timeoutMs:30000,graceMs:2000},blocks:400,
+      budget:{authorizationId:"REPLACE_WITH_UNIQUE_LOCAL_AUTHORIZATION",accountId:"REPLACE_WITH_DISPOSABLE_ACCOUNT",capNano:1000000000,perDecisionNano:20000000},
+      eligibility:{policy:"strict-v1",minBlocks:30,minHandsPerAgent:180,corrections:"exclude-block",failures:"exclude-block",humans:"forbidden"},inference:"local-mock",
+      championship:{format:"sit-and-go",bestOf:1,mode:"elimination",levels:[{afterHands:0,smallBlind:25,bigBlind:50},{afterHands:15,smallBlind:50,bigBlind:100},{afterHands:30,smallBlind:100,bigBlind:200},{afterHands:45,smallBlind:200,bigBlind:400},{afterHands:60,smallBlind:400,bigBlind:800},{afterHands:80,smallBlind:1000,bigBlind:2000}]}
+    },null,2));return;
+  }
   if(command==="example") {
-    if(id!==undefined&&!['cash','elimination'].includes(id))throw new Error("Choose cash or elimination");
+    if(id!==undefined&&!['cash','elimination'].includes(id))throw new Error("Choose cash, elimination or sit-and-go");
     const mode=id==="cash"?"cash":"elimination",prompt=promptSpec(mode==="cash"?"heads-up-cash":"heads-up-elimination");
     const registry=ModelRegistry.fromJson(JSON.parse(readFileSync(resolve(import.meta.dirname,"../../../../config/models.json"),"utf8")));
     console.log(JSON.stringify({name:"Local heads-up championship",agents:registry.defaultSeats().slice(0,2).map((model,i)=>({id:`agent-${i}`,kind:"llm",model,promptVersion:prompt.version,promptDigest:digest([prompt.system,ACTION_JSON_SCHEMA])})),
@@ -19,7 +30,7 @@ async function main() {
       championship:{format:"best-of",bestOf:3,mode,levels:mode==="cash"?[{afterHands:0,smallBlind:50,bigBlind:100}]:[{afterHands:0,smallBlind:50,bigBlind:100},{afterHands:20,smallBlind:100,bigBlind:200},{afterHands:40,smallBlind:500,bigBlind:1000},{afterHands:80,smallBlind:10000,bigBlind:20000}]}
     },null,2));return;
   }
-  if(!["step","report"].includes(command??"")||!id)throw new Error("Usage: championship example [cash|elimination] | step <experiment-id> [maxHands] | report <experiment-id>");
+  if(!["step","report"].includes(command??"")||!id)throw new Error("Usage: championship example [cash|elimination|sit-and-go] | step <experiment-id> [maxHands] | report <experiment-id>");
   // Same explicit disposable DB boundary as Phase 2. Never load .env or provider credentials.
   const url=new URL(process.env.BENCHMARK_DATABASE_URL??"");
   if(!["127.0.0.1","localhost","[::1]"].includes(url.hostname)||!/^\/(arena_benchmark_|arena_test_)[a-zA-Z0-9_]+$/.test(url.pathname))throw new Error("Use a disposable local benchmark database");

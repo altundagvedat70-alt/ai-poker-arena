@@ -5,7 +5,7 @@ import { seedCommitment } from "@arena/engine-adapter";
 import { TableActor } from "../src/table/TableActor";
 import { FakeScheduler } from "../src/table/scheduler";
 import { DEFAULT_TABLE_CONFIG } from "../src/table/types";
-import { blockSeed, digest, planExperiment, rotationsPerBlock, type ExperimentManifest } from "../src/benchmark/plan";
+import { blockSeed, canonical, digest, planExperiment, rotationsPerBlock, verifyManifest, type ExperimentManifest } from "../src/benchmark/plan";
 import { analyzeResults, type ResultRow } from "../src/benchmark/statistics";
 import type { TrialResult } from "../src/benchmark/result";
 import { blindLevel } from "../src/championship/state";
@@ -81,6 +81,14 @@ describe("six-max sit-and-go configuration, prompt and plan", () => {
     expect(other.schedule[0]!.commitment).not.toBe(a.schedule[0]!.commitment);
     const variety = new Set(Array.from({ length: 12 }, (_, i) => { const p = planExperiment(sitAndGoConfig(40), (i + 40).toString(16).padStart(2, "0").repeat(32)); return `${p.schedule[0]!.seats.join()}|${p.matches![0]!.initialButton}`; }));
     expect(variety.size).toBeGreaterThan(6);
+    // The committed seating, button and slots cannot be changed for a running tournament.
+    expect(() => { (a.matches![0] as { initialButton?: number }).initialButton = 0; }).toThrow();
+    const copy = JSON.parse(canonical(a)) as ExperimentManifest;
+    for (const tamper of [(m: ExperimentManifest) => { m.matches![0]!.initialButton = (m.matches![0]!.initialButton! + 1) % 6; }, (m: ExperimentManifest) => { m.schedule[5]!.seats.reverse(); },
+      (m: ExperimentManifest) => { m.matches![0]!.agents.reverse(); }, (m: ExperimentManifest) => { m.schedule.pop(); }, (m: ExperimentManifest) => { m.config.championship!.levels[1]!.bigBlind = 6; }]) {
+      const t = JSON.parse(canonical(copy)) as ExperimentManifest; tamper(t); expect(() => verifyManifest(t, MASTER)).toThrow();
+    }
+    expect(verifyManifest(copy, MASTER)).toEqual(a);
     expect(rotationsPerBlock(a)).toBe(1);
     expect(rotationsPerBlock(planExperiment(benchmarkConfig(), MASTER))).toBe(6);
     expect(rotationsPerBlock(planExperiment(headsUpConfig(undefined, 2, 2), MASTER))).toBe(2);
