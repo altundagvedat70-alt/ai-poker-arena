@@ -3,7 +3,7 @@ import type { AgentView, LegalActions } from "@arena/protocol";
 import type { ChatMessage } from "./client";
 
 export const PROMPT_VERSION = "neutral-v1";
-export type PokerMode = "heads-up-cash" | "heads-up-elimination";
+export type PokerMode = "heads-up-cash" | "heads-up-elimination" | "six-max-tournament";
 
 /**
  * Identical for every model: the rules of the response, nothing about how to
@@ -23,6 +23,9 @@ export const SYSTEM_PROMPT = [
 /** Explicit new contexts; the approved six-player prompt remains byte-for-byte unchanged. */
 export function promptSpec(mode?: PokerMode): { version: string; system: string } {
   if (!mode) return { version: PROMPT_VERSION, system: SYSTEM_PROMPT };
+  if (mode === "six-max-tournament") return { version: "six-max-tournament-v1", system: SYSTEM_PROMPT
+    .replace("as one seat in a cash game", "as one entrant in a sit-and-go tournament (no rebuys)")
+    .replace("Your goal is to maximize your chips over many hands.", "Your goal is to be the last entrant with chips. Blinds increase as hands are completed. An entrant with zero chips is permanently eliminated.") };
   return { version: `${mode}-v1`, system: SYSTEM_PROMPT.replace("six-handed", "heads-up")
     .replace("as one seat in a cash game", mode === "heads-up-elimination" ? "as one entrant in an elimination match with no rebuys" : "as one seat in a cash game")
     .replace("Your goal is to maximize your chips over many hands.", mode === "heads-up-elimination" ? "Your goal is to win all the chips. An entrant with zero chips is permanently eliminated." : "Your goal is to maximize your chips over many hands.") };
@@ -72,7 +75,7 @@ export function legalLine(legal: LegalActions): string {
  */
 export function buildUserMessage(view: AgentView, mode?: PokerMode): string {
   const lines: string[] = [];
-  lines.push(`HAND #${view.handNo}  Blinds ${fmt(view.smallBlind)}/${fmt(view.bigBlind)}  Table: ${mode ? "Heads-up" : "6-max"} NLHE  Street: ${view.street.toUpperCase()}`);
+  lines.push(`HAND #${view.handNo}  Blinds ${fmt(view.smallBlind)}/${fmt(view.bigBlind)}  Table: ${mode && mode !== "six-max-tournament" ? "Heads-up" : "6-max"} NLHE  Street: ${view.street.toUpperCase()}`);
   lines.push(
     `You: Seat ${view.you.seat} (${view.you.position})  Stack ${fmt(view.you.stack)}  Street bet ${fmt(view.you.streetBet)}  Hole: ${view.you.holeCards.join(" ")}`,
   );

@@ -4,8 +4,8 @@ import { seedCommitment } from "@arena/engine-adapter";
 export { canonical, digest, ExperimentConfigSchema, type ExperimentConfig };
 
 export interface TrialPlan { index: number; block: number; rotation: number; tableId: string; handId: string; seats: string[]; commitment: string; match?:number; hand?:number; button?:number }
-export interface MatchPlan { index:number; pair:number; game:number; agents:[string,string]; trials:number[] }
-export interface ExperimentManifest { version: 1; id: string; config: ExperimentConfig; masterCommitment: string; design: "reset-stacks-cyclic-six-v1" | "reset-stacks-paired-heads-up-v1" | "heads-up-championship-v1"; schedule: TrialPlan[]; matches?:MatchPlan[] }
+export interface MatchPlan { index:number; pair:number; game:number; agents:[string,string,...string[]]; trials:number[]; initialButton?:number }
+export interface ExperimentManifest { version: 1; id: string; config: ExperimentConfig; masterCommitment: string; design: "reset-stacks-cyclic-six-v1" | "reset-stacks-paired-heads-up-v1" | "heads-up-championship-v1" | "six-max-sit-and-go-v1"; schedule: TrialPlan[]; matches?:MatchPlan[] }
 
 export function blockSeed(master: string, block: number, experimentContext: string): string {
   if (!/^[a-f0-9]{64}$/.test(master)) throw new Error("A private 256-bit master seed is required");
@@ -18,8 +18,21 @@ export function planExperiment(input: unknown, master: string): Readonly<Experim
   const config = ExperimentConfigSchema.parse(input);
   const masterCommitment = digest(["arena-benchmark-v1/master", master]);
   const hu=config.rules.variant==="heads-up-nlhe";
-  const design = config.championship ? "heads-up-championship-v1" : hu ? "reset-stacks-paired-heads-up-v1" : "reset-stacks-cyclic-six-v1";
+  const sitAndGo=config.championship?.format==="sit-and-go";
+  const design = sitAndGo ? "six-max-sit-and-go-v1" : config.championship ? "heads-up-championship-v1" : hu ? "reset-stacks-paired-heads-up-v1" : "reset-stacks-cyclic-six-v1";
   const id = `exp-${digest({ version: 1, config, masterCommitment, design })}`;
+  if(sitAndGo) {
+    // Seats and the first button are committed to the private master; fixed for the whole tournament.
+    const draw=(label:string,n:number)=>Number.parseInt(blockSeed(master,0,`${id}/${label}`).slice(0,12),16)%n;
+    const seats=config.agents.map(a=>a.id);
+    for(let i=seats.length-1;i>0;i--){const j=draw(`seat/${i}`,i+1);[seats[i],seats[j]]=[seats[j]!,seats[i]!];}
+    const initialButton=draw("button",seats.length);
+    const schedule:TrialPlan[]=Array.from({length:config.blocks},(_,index)=>{
+      const tableId=`${id}/trial/${index}`,handId=`${tableId}/hand`;
+      return {index,block:index,rotation:0,tableId,handId,seats:[...seats],commitment:seedCommitment(blockSeed(master,index,id),handId),match:0,hand:index};
+    });
+    return freeze({version:1,id,config,masterCommitment,design,schedule,matches:[{index:0,pair:0,game:0,agents:[seats[0]!,seats[1]!,...seats.slice(2)],trials:schedule.map(t=>t.index),initialButton}]});
+  }
   if(config.championship) {
     const schedule:TrialPlan[]=[], matches:MatchPlan[]=[];
     const pairs:[string,string][]=[];
@@ -49,7 +62,7 @@ export function planExperiment(input: unknown, master: string): Readonly<Experim
   return freeze({ version: 1, id, config, masterCommitment, design, schedule });
 }
 
-export const rotationsPerBlock=(manifest:ExperimentManifest):number=>manifest.config.rules.variant==="6-max-nlhe"?6:manifest.config.championship?.mode==="elimination"?1:2;
+export const rotationsPerBlock=(manifest:ExperimentManifest):number=>manifest.config.championship?.mode==="elimination"?1:manifest.config.rules.variant==="6-max-nlhe"?6:2;
 
 export function verifyManifest(value: unknown, master: string): Readonly<ExperimentManifest> {
   const m = value as ExperimentManifest;

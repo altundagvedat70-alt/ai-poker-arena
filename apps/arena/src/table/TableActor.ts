@@ -74,7 +74,7 @@ export interface TableActorDeps {
   /** Hand seeds; defaults to 32 bytes from the OS CSPRNG. */
   seeds?: () => HandSeed;
   ids?: () => string;
-  /** Verified boundary snapshot for a new heads-up hand; cash defaults remain unchanged. */
+  /** Verified boundary snapshot for a new heads-up or six-seat elimination hand; cash defaults remain unchanged. */
   initialStacks?: readonly number[];
   initialBlinds?: BlindPlan;
 }
@@ -124,14 +124,25 @@ export class TableActor {
   private faulted = false;
 
   constructor(config: ArenaTableConfig, deps: TableActorDeps) {
-    if(config.elimination && (config.maxSeats!==2 || config.aiAutoRebuy))throw new Error("Elimination requires exactly two seats and no automatic rebuys");
+    if(config.elimination && (![2,6].includes(config.maxSeats) || config.aiAutoRebuy))throw new Error("Elimination requires two or six seats and no automatic rebuys");
     this.config = config;
     this.scheduler = deps.scheduler;
     this.seeds = deps.seeds ?? generateSeed;
     this.ids = deps.ids ?? randomUUID;
-    if (deps.initialStacks && (deps.initialStacks.length!==config.maxSeats || deps.initialStacks.some(n=>!Number.isSafeInteger(n)||n<=0) || !Number.isSafeInteger(deps.initialStacks.reduce((a,b)=>a+b,0)))) throw new Error("Invalid initial stack snapshot");
-    if ((deps.initialStacks || deps.initialBlinds) && config.maxSeats!==2) throw new Error("Boundary snapshots are heads-up only");
-    if (deps.initialBlinds && (![0,1].includes(deps.initialBlinds.buttonSeat) || deps.initialBlinds.smallBlindSeat!==deps.initialBlinds.buttonSeat || deps.initialBlinds.bigBlindSeat!==1-deps.initialBlinds.buttonSeat)) throw new Error("Invalid heads-up blind positions");
+    // Six-seat snapshots exist only for elimination tournaments: a zero entry is an eliminated, permanently empty seat.
+    const sixSeat=config.maxSeats===6 && !!config.elimination;
+    if (deps.initialStacks && (deps.initialStacks.length!==config.maxSeats || deps.initialStacks.some(n=>!Number.isSafeInteger(n)||n<(sixSeat?0:1)) || deps.initialStacks.filter(n=>n>0).length<2 || !Number.isSafeInteger(deps.initialStacks.reduce((a,b)=>a+b,0)))) throw new Error("Invalid initial stack snapshot");
+    if ((deps.initialStacks || deps.initialBlinds) && config.maxSeats!==2 && !sixSeat) throw new Error("Boundary snapshots are heads-up or elimination-tournament only");
+    if (config.maxSeats===2 && deps.initialBlinds && (![0,1].includes(deps.initialBlinds.buttonSeat) || deps.initialBlinds.smallBlindSeat!==deps.initialBlinds.buttonSeat || deps.initialBlinds.bigBlindSeat!==1-deps.initialBlinds.buttonSeat)) throw new Error("Invalid heads-up blind positions");
+    if (sixSeat && (deps.initialBlinds || deps.initialStacks)) {
+      if (!deps.initialBlinds || !deps.initialStacks) throw new Error("A tournament boundary needs both stacks and blind positions");
+      const alive=deps.initialStacks.flatMap((n,seat)=>n>0?[seat]:[]),after=(seat:number)=>alive.find(s=>s>seat)??alive[0]!;
+      const {buttonSeat,smallBlindSeat,bigBlindSeat}=deps.initialBlinds;
+      const valid=alive.length===2 ? alive.includes(buttonSeat) && smallBlindSeat===buttonSeat && bigBlindSeat===after(buttonSeat)
+        : alive.includes(buttonSeat) && smallBlindSeat===after(buttonSeat) && bigBlindSeat===after(smallBlindSeat);
+      if (!valid) throw new Error("Invalid tournament blind positions");
+      deps.initialStacks.forEach((n,seat)=>{if(n===0)this.eliminatedSeats.add(seat);});
+    }
     this.initialStacks=deps.initialStacks ? [...deps.initialStacks] : undefined;
     this.initialBlinds=deps.initialBlinds ? {...deps.initialBlinds} : undefined;
     this.engine = new EngineTable({ smallBlind: config.smallBlind, bigBlind: config.bigBlind, maxSeats: config.maxSeats });
@@ -710,6 +721,7 @@ export class TableActor {
   }
 
   private seatOccupant(rt: SeatRuntime, occupant: OccupantSpec): void {
+    if (this.eliminatedSeats.has(rt.seat)) throw new Error("An eliminated seat cannot be reseated");
     const now = this.scheduler.now();
     const buyIn=this.initialStacks && !this.initialSeated.has(rt.seat) ? this.initialStacks[rt.seat]! : this.config.buyIn;
     this.initialSeated.add(rt.seat);

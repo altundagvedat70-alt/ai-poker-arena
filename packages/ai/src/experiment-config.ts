@@ -16,21 +16,23 @@ export const ExperimentConfigSchema = z.object({
   budget: z.object({ authorizationId: z.string().min(1).max(200), accountId: z.string().min(1).max(200), capNano: nano, perDecisionNano: nano }).strict(),
   eligibility: z.object({ policy: z.literal("strict-v1"), minBlocks: z.number().int().min(30), minHandsPerAgent: z.number().int().min(180), corrections: z.literal("exclude-block"), failures: z.literal("exclude-block"), humans: z.literal("forbidden") }).strict(),
   inference: z.literal("local-mock"),
-  championship: z.object({ format: z.enum(["match","best-of","round-robin"]), bestOf: z.number().int().min(1).max(15).refine(n => n%2===1,"bestOf must be odd"),
+  championship: z.object({ format: z.enum(["match","best-of","round-robin","sit-and-go"]), bestOf: z.number().int().min(1).max(15).refine(n => n%2===1,"bestOf must be odd"),
     mode: z.enum(["cash","elimination"]),
     levels: z.array(z.object({ afterHands:z.number().int().nonnegative(),smallBlind:nano,bigBlind:nano }).strict()).min(1).max(100),
   }).strict().optional(),
 }).strict().superRefine((c, ctx) => {
   if (new Set(c.agents.map(a => a.id)).size !== c.agents.length) ctx.addIssue({ code: "custom", message: "Agent IDs must be unique" });
   const hu=c.rules.variant==="heads-up-nlhe", championship=c.championship;
-  if ((!hu && (c.agents.length!==6 || championship)) || (hu && !championship && c.agents.length!==2) || (championship && championship.format!=="round-robin" && c.agents.length!==2)) ctx.addIssue({code:"custom",message:"Invalid player count or championship format"});
+  const sitAndGo=championship?.format==="sit-and-go";
+  if ((!hu && (c.agents.length!==6 || (championship && !sitAndGo))) || (hu && (sitAndGo || (!championship && c.agents.length!==2))) || (championship && !sitAndGo && championship.format!=="round-robin" && c.agents.length!==2)) ctx.addIssue({code:"custom",message:"Invalid player count or championship format"});
+  if (sitAndGo && (championship.bestOf!==1 || championship.mode!=="elimination")) ctx.addIssue({code:"custom",message:"A sit-and-go is one six-entrant elimination tournament"});
   if(championship) {
     if (championship.format==="match" && championship.bestOf!==1) ctx.addIssue({code:"custom",message:"Single match requires bestOf=1"});
     const levels=championship.levels;
     if(levels[0]!.afterHands!==0 || levels.some((l,i)=>l.bigBlind<l.smallBlind || (i>0 && (l.afterHands<=levels[i-1]!.afterHands || l.smallBlind<levels[i-1]!.smallBlind || l.bigBlind<levels[i-1]!.bigBlind))) || levels[0]!.smallBlind!==c.rules.smallBlind || levels[0]!.bigBlind!==c.rules.bigBlind) ctx.addIssue({code:"custom",message:"Blind levels must begin at hand zero and progress monotonically"});
     if(championship.mode==="cash" && levels.length!==1) ctx.addIssue({code:"custom",message:"Cash benchmarks use fixed blinds"});
   }
-  const prompt=promptSpec(hu ? championship?.mode==="elimination" ? "heads-up-elimination" : "heads-up-cash" : undefined);
+  const prompt=promptSpec(hu ? championship?.mode==="elimination" ? "heads-up-elimination" : "heads-up-cash" : sitAndGo ? "six-max-tournament" : undefined);
   if(c.agents.some(a=>a.promptVersion!==prompt.version || a.promptDigest!==digest([prompt.system,ACTION_JSON_SCHEMA])))ctx.addIssue({code:"custom",message:"Prompt version/digest does not match game mode"});
   if (c.rules.bigBlind < c.rules.smallBlind || c.rules.stack < c.rules.bigBlind * 2 || c.rules.stack * 6 > Number.MAX_SAFE_INTEGER) ctx.addIssue({ code: "custom", message: "Invalid blinds or stacks" });
   if (c.budget.perDecisionNano > c.budget.capNano) ctx.addIssue({ code: "custom", message: "Decision cap exceeds experiment authorization" });

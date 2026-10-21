@@ -10,6 +10,7 @@ import { TableLease } from "../server/ownership";
 import { TableActor } from "../table/TableActor";
 import { RealScheduler } from "../table/scheduler";
 import { DEFAULT_TABLE_CONFIG } from "../table/types";
+import type { BlindPlan } from "@arena/engine-adapter";
 import { InformationCheck } from "../runs/shared";
 import { blockSeed, digest, type ExperimentManifest, type TrialPlan } from "./plan";
 import { buildTrialResult, type TrialResult } from "./result";
@@ -53,7 +54,8 @@ export async function runExperiment(db: ArenaDb, id: string, options: BenchmarkR
   } finally { options.signal?.removeEventListener("abort", stop); await lease.release(); }
 }
 
-export interface HandBoundary { stacks:number[];button:number;smallBlind:number;bigBlind:number }
+/** Verified state carried into the next single-hand table. A zero stack is an eliminated entrant's empty seat. */
+export interface HandBoundary { stacks:number[];button:number;smallBlind:number;bigBlind:number;positions?:BlindPlan }
 export async function runTrial(db: ArenaDb, manifest: ExperimentManifest, trial: TrialPlan, seed: string, lease: TableLease, options: BenchmarkRunOptions, stopped: () => boolean, boundary?:HandBoundary): Promise<TrialResult> {
   const c = manifest.config;
   if (seedCommitment(seed, trial.handId) !== trial.commitment) throw new Error("Seed does not match immutable plan");
@@ -71,10 +73,11 @@ export async function runTrial(db: ArenaDb, manifest: ExperimentManifest, trial:
     await new ExperimentStore(db).bindBudget(manifest.id, trial.index, budget.sessionId, lease);
     mock = await startMockOpenRouter({ apiKey: "benchmark-local-mock", costPerRequest: 0.0001, seed: trial.index + 1, ...options.mock });
     const scheduler = new RealScheduler(); let seq = 0;
+    const seated = boundary ? boundary.stacks.flatMap((n, seat) => n > 0 ? [seat] : []) : trial.seats.map((_, seat) => seat);
     actor = new TableActor({ ...DEFAULT_TABLE_CONFIG, maxSeats:trial.seats.length, tableId: trial.tableId, name: "Private benchmark", smallBlind: boundary?.smallBlind??c.rules.smallBlind, bigBlind: boundary?.bigBlind??c.rules.bigBlind,
       buyIn: c.rules.stack, agentTimeoutMs: c.rules.timeoutMs, agentGraceMs: c.rules.graceMs, interHandMs: 60000, holeCamAllowed: false, aiAutoRebuy: false,elimination:c.championship?.mode==="elimination"||undefined },
-    { scheduler, seeds: () => seed, ids: () => seq++ < trial.seats.length ? `${trial.tableId}/session/${seq-1}` : trial.handId,
-      initialStacks:boundary?.stacks,initialBlinds:boundary?{buttonSeat:boundary.button,smallBlindSeat:boundary.button,bigBlindSeat:1-boundary.button}:undefined });
+    { scheduler, seeds: () => seed, ids: () => seq++ < seated.length ? `${trial.tableId}/session/${seq-1}` : trial.handId,
+      initialStacks:boundary?.stacks,initialBlinds:boundary?boundary.positions??{buttonSeat:boundary.button,smallBlindSeat:boundary.button,bigBlindSeat:1-boundary.button}:undefined });
     const localActor = actor;
     const configs = trial.seats.map(id => c.agents.find(a => a.id === id)!);
     recorder = new HandRecorder(db, fail, tx => lease.guard(tx), r => {
@@ -104,8 +107,8 @@ export async function runTrial(db: ArenaDb, manifest: ExperimentManifest, trial:
       if (failed || stopped()) throw new Error("Experiment infrastructure unavailable");
       if (info.leaks.length) { fail(); throw new Error("Information isolation failed"); }
     };
-    const agents = new Map(configs.map(a => [a.id, new PokerAgent(a.id, a.model, { gameMode:c.rules.variant==="heads-up-nlhe"?c.championship?.mode==="elimination"?"heads-up-elimination":"heads-up-cash":undefined,client, budget, telemetry, timeoutMs: c.rules.timeoutMs, dataCollection: "deny", beforeDispatch: ready, onInfrastructureFailure: fail })]));
-    configs.forEach((a, seat) => actor!.setSeatPolicy(seat, { refill: { kind: "ai", agentId: a.id, modelId: a.model.id, label: "Private benchmark agent" }, claimable: false }));
+    const agents = new Map(configs.map(a => [a.id, new PokerAgent(a.id, a.model, { gameMode:c.rules.variant==="heads-up-nlhe"?c.championship?.mode==="elimination"?"heads-up-elimination":"heads-up-cash":c.championship?.format==="sit-and-go"?"six-max-tournament":undefined,client, budget, telemetry, timeoutMs: c.rules.timeoutMs, dataCollection: "deny", beforeDispatch: ready, onInfrastructureFailure: fail })]));
+    configs.forEach((a, seat) => actor!.setSeatPolicy(seat, { refill: seated.includes(seat) ? { kind: "ai", agentId: a.id, modelId: a.model.id, label: "Private benchmark agent" } : null, claimable: false }));
     manager = new AgentManager({ actor, scheduler, agentFor: occupant => {
       const a = agents.get(occupant.agentId); if (!a || a.model.id !== occupant.modelId) throw new Error("Unplanned participant"); return a;
     }, minThinkDisplayMs: 0 });
@@ -115,7 +118,7 @@ export async function runTrial(db: ArenaDb, manifest: ExperimentManifest, trial:
     if (failed || stopped() || !ended || info.leaks.length) throw new Error("Experiment recording incomplete");
     await budget.close();
     await recorder.complete(1);
-    const result = await buildTrialResult(db, manifest, trial);
+    const result = await buildTrialResult(db, manifest, trial, seated);
     if(boundary && result.participants.some(p=>p.startStack!==boundary.stacks[p.seat]))throw new Error("Boundary stack snapshot mismatch");
     await new ExperimentStore(db).finish(manifest.id, trial.index, result, lease);
     return result;

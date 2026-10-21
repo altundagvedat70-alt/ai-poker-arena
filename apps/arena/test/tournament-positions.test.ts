@@ -71,7 +71,7 @@ describe("six-max tournament positions match a continuous engine table", () => {
           else if (alive.includes(previous.smallBlindSeat!)) coverage.toHeadsUpBbBusted++;
           else coverage.toHeadsUpFallbackPastSb++;
         }
-        previous = { buttonSeat: a.start.buttonSeat, smallBlindSeat: a.start.smallBlindSeat, bigBlindSeat: a.start.bigBlindSeat, dealt: a.start.seats.length };
+        previous = { buttonSeat: a.start.buttonSeat, smallBlindSeat: a.start.smallBlindSeat, bigBlindSeat: a.start.bigBlindSeat!, dealt: a.start.seats.length };
         carried = a.end;
         // A continuous tournament table stands busted entrants at the boundary (TableActor never refills them).
         for (const s of busted) continuous.stand(`p${s}`, 0);

@@ -21,7 +21,7 @@ export interface ArenaTableConfig {
   sitOutMsBeforeRelease: number;
   holeCamAllowed: boolean;
   aiAutoRebuy: boolean;
-  /** Explicit heads-up elimination; busted seats cannot refill or accept takeovers. */
+  /** Explicit elimination (two or six seats); busted seats cannot refill or accept takeovers. */
   elimination?: boolean;
 }
 

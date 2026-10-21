@@ -33,12 +33,14 @@ export function analyzeResults(manifest: ExperimentManifest, rows: ResultRow[]) 
   const identities = new Map(manifest.config.agents.map(a => [a.id,{ hash:digest(a), modelId:a.model.id }]));
   const rotations=rotationsPerBlock(manifest), players=manifest.config.rules.variant==="6-max-nlhe"?6:2;
   const elimination=manifest.config.championship?.mode==="elimination";
+  // A sit-and-go deals in only its surviving entrants; every other design deals in every seat.
+  const dealt=(n:number)=>manifest.config.championship?.format==="sit-and-go"?n>=2&&n<=players:n===players;
   const plannedBlocks=new Set(manifest.schedule.map(t=>t.block)).size;
   const validBlocks: number[] = [];
   for (let b = 0; b < plannedBlocks; b++) {
     const block = blocks.get(b) ?? [];
     if (block.length === rotations && block.every(r => r.status === "complete" && r.result?.status === "complete" && r.result.rated && r.result.handId === manifest.schedule[r.index]!.handId && r.result.reasons.length === 0
-      && r.result.participants.length === players && new Set(r.result.participants.map(p => p.seat)).size === players && new Set(r.result.participants.map(p => p.agentId)).size === players
+      && dealt(r.result.participants.length) && new Set(r.result.participants.map(p => p.seat)).size === r.result.participants.length && new Set(r.result.participants.map(p => p.agentId)).size === r.result.participants.length
       && r.result.participants.every(p => p.agentId === manifest.schedule[r.index]!.seats[p.seat] && Number.isSafeInteger(p.net) && p.configHash === identities.get(p.agentId)?.hash && p.modelId === identities.get(p.agentId)?.modelId)
       && r.result.participants.reduce((n,p) => n+p.net,0) === 0)) validBlocks.push(b);
   }
